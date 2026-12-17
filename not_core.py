@@ -139,3 +139,47 @@ def target_bounds(price, policy=Policy()):
     short=price*(1-s)*(1-m-f)/((1+f)*(1+s))
     long=price*(1+s)*(1+m+f)/((1-f)*(1-s))
     return short,long
+
+def replay_interval(trade, candles, policy, since, through):
+    """No synthetic certainty for boundary candles. A hit outside the observed
+    time slice is unknowable from OHLC; record a separately labeled modeled loss.
+    Closed interior minutes use a conservative STOP-first convention."""
+    for start,o,h,l,close in candles:
+        partial=start<since or start+MINUTE>through
+        if partial:
+            hit = l<=trade["stop"]<=h or l<=trade["target"]<=h
+            if trade["direction"]==1:
+                hit=hit or l<=trade["stop"] or h>=trade["target"]
+            else:
+                hit=hit or h>=trade["stop"] or l<=trade["target"]
+            guard=trade.get("funding_at")
+            if hit or (guard and start+MINUTE>guard-MINUTE and through>=guard-MINUTE):
+                result=exit_trade(trade,trade["stop"],policy,True)
+                return dict(result,reason="OUTAGE_AMBIGUOUS",quality="BOUNDARY_AMBIGUOUS",ts=max(start,since))
+            continue
+        result=settle_outage(trade,[(start,o,h,l,close)],policy,since)
+        if result:
+            both=(l<=trade["stop"] and h>=trade["target"]) if trade["direction"]==1 else (h>=trade["stop"] and l<=trade["target"])
+            return dict(result,quality="OHLC_BOTH" if both else "OHLC_REPLAY")
+    return None
+
+def cluster_features(profile,rows):
+    """Compact deterministic features, in contract quantity units."""
+    if not profile:return {}
+    bins=profile["bins"]; total=profile["buy"]+profile["sell"]
+    signed={p:b-s for p,(b,s) in bins.items()}
+    weighted=sum((p*(b+s) for p,(b,s) in bins.items()),ZERO)
+    pos=max(signed,key=lambda p:(signed[p],-p))
+    neg=min(signed,key=lambda p:(signed[p],p))
+    # Contiguous value area expansion over observed price bins.
+    prices=sorted(bins);i=j=prices.index(profile["volume_poc"])
+    acc=sum(bins[prices[i]])
+    while acc<total*D(".7") and (i>0 or j+1<len(prices)):
+        left=sum(bins[prices[i-1]]) if i>0 else D(-1)
+        right=sum(bins[prices[j+1]]) if j+1<len(prices) else D(-1)
+        if left>=right:i-=1;acc+=left
+        else:j+=1;acc+=right
+    return {"vwap":str(weighted/total),"delta_ratio":str((profile["buy"]-profile["sell"])/total),
+            "positive_poc":str(pos) if signed[pos]>0 else None,"negative_poc":str(neg) if signed[neg]<0 else None,
+            "value_area_low":str(prices[i]),"value_area_high":str(prices[j]),"trade_count":len(rows),
+            "largest_trade":str(max((q for _,q,_ in rows),default=ZERO))}

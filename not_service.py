@@ -9,7 +9,7 @@ import websocket
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from not_core import Policy, cluster, candidate, exit_trade, execution, net_return, settle_outage, indicators, untouched_extrema, target_bounds, MINUTE
+from not_core import Policy, cluster, candidate, exit_trade, execution, net_return, settle_outage, replay_interval, cluster_features, indicators, untouched_extrema, target_bounds, MINUTE
 
 ROOT=Path(__file__).resolve().parent
 CFG=Path(os.environ.get("NOT_CONFIG",str(ROOT/"config.json")))
@@ -137,6 +137,14 @@ def annual(c):
         (array_agg(o ORDER BY start_ms))[1],max(h),min(l),(array_agg(c ORDER BY start_ms DESC))[1],sum(v)
         FROM candles WHERE tf='M' AND to_timestamp(start_ms/1000.0)<date_trunc('year',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
         GROUP BY 2 ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v""")
+def historical_funding(cfg,at):
+    # Actual settled rate, exact settlement timestamp. Public mark OHLC open is a proxy, not exact execution.
+    rates=rest(cfg,"funding/history",startTime=at,endTime=at,limit=1)["list"]
+    exact=[finite(r["fundingRate"]) for r in rates if int(r["fundingRateTimestamp"])==at]
+    bars=rest(cfg,"mark-price-kline",interval="1",start=boundary("1",at),end=boundary("1",at)+MINUTE-1,limit=1)["list"]
+    marks=[finite(r[1]) for r in bars if int(r[0])==boundary("1",at)]
+    if len(exact)!=1 or len(marks)!=1 or marks[0]<=0:raise RuntimeError("settled funding or mark proxy unavailable")
+    return exact[0],marks[0]
 def minute_klines(cfg,start,end):
     """Exchange 1m candles with start in [start,end], ascending, including the current partial one."""
     out={};pos=start
@@ -192,8 +200,9 @@ def frozen(trade):
     # The fee/slippage model is frozen at entry even if config has changed.
     return Policy(fee=trade["fee"],slip=trade["slip"])
 def record(c,trade,result,ts):
-    c.execute("UPDATE trades SET closed_ms=%s,exit=%s,reason=%s,gain=%s,funding=%s,unmonitored_ms=NULL WHERE id=%s AND closed_ms IS NULL",
-              (ts,result["exit"],result["reason"],result["gain"],trade.get("funding") or 0,trade["id"]))
+    quality=result.get("quality","SYNTHETIC_STOP" if result["reason"]=="OUTAGE_STOP" else "TICK_MODEL")
+    c.execute("UPDATE trades SET closed_ms=%s,exit=%s,reason=%s,gain=%s,funding=%s,unmonitored_ms=NULL,exit_quality=%s,funding_quality=%s WHERE id=%s AND closed_ms IS NULL",
+              (ts,result["exit"],result["reason"],result["gain"],trade.get("funding") or 0,quality,trade.get("funding_quality","NONE"),trade["id"]))
     return result
 def close(c,trade,price,ts,policy=None,outage=False):
     result=exit_trade(trade,price,frozen(trade),outage)
@@ -207,7 +216,8 @@ def gap(c,reason,policy=None):
     """Market observation lost. An open position is NOT closed here: it is marked unmonitored
     from the last processed trade and is replayed against exchange 1m OHLC on the next trade."""
     with c.transaction():
-        last=c.execute("SELECT max(ts) AS ts FROM ticks").fetchone()["ts"]
+        checkpoint=c.execute("SELECT ts FROM market_checkpoint WHERE singleton=true").fetchone()
+        last=checkpoint["ts"] if checkpoint else c.execute("SELECT max(ts) AS ts FROM ticks").fetchone()["ts"]
         c.execute("UPDATE trades SET unmonitored_ms=coalesce(unmonitored_ms,greatest(opened_ms,%s)) WHERE closed_ms IS NULL",(last,))
         start=boundary("1",min(last,now())) if last is not None else boundary("1",now())
         c.execute("UPDATE profiles SET state='SUSPENDED',suspended_ms=%s WHERE state='OPEN'",(start,))
@@ -230,12 +240,12 @@ def reconcile_profiles(c,through):
         c.execute("UPDATE profiles SET state=CASE WHEN delta_poc BETWEEN %s AND %s THEN 'TOUCHED' ELSE 'OPEN' END,suspended_ms=NULL WHERE state='SUSPENDED' AND suspended_ms=%s",(lo,hi,start))
 
 class Engine:
-    def __init__(self,c,policy,klines=None,catch_up=None):
+    def __init__(self,c,policy,klines=None,catch_up=None,funding_lookup=None):
         self.c=c;self.policy=policy;self.first=boundary("1",now())+MINUTE
         self.last=None;self.good=deque(maxlen=policy.warmup);self.pending={}
         self.watermark=0;self.next_funding=None;self.funding_rate=None;self.requires_reconnect=False
         # klines(start,end) -> validated exchange 1m rows; catch_up(tf) -> REST fill from the history cursor.
-        self.klines=klines;self.catch_up=catch_up
+        self.klines=klines;self.catch_up=catch_up;self.funding_lookup=funding_lookup
     def invalidate(self,reason):
         LOG.warning("market data invalidated: %s",reason)
         gap(self.c,reason,self.policy)
@@ -259,8 +269,8 @@ class Engine:
         first=boundary("1",since);cur=boundary("1",ts)
         if self.klines and cur-first<=REPLAY_LIMIT:
             rows=self.klines(first,ts)
-            if [r[0] for r in rows if r[0]<cur]==list(range(first,cur,MINUTE)):
-                result=settle_outage(trade,[r[:5] for r in rows if r[0]<=cur],pol,since)
+            if [r[0] for r in rows if r[0]<=cur]==list(range(first,cur+MINUTE,MINUTE)):
+                result=replay_interval(trade,[r[:5] for r in rows if r[0]<=cur],pol,since,ts)
                 if result is None:
                     c.execute("UPDATE trades SET unmonitored_ms=NULL WHERE id=%s",(trade["id"],))
                     LOG.info("open paper position survived unmonitored interval")
@@ -276,12 +286,22 @@ class Engine:
             close(self.c,trade,trade["stop"],ts,None,True);return
         if ts>=funding_at:
             # No trade arrived inside the guard minute: the settlement was not avoided.
-            if self.funding_rate is None:
-                close(self.c,trade,trade["stop"],ts,None,True);return
-            trade=dict(trade,funding=trade["direction"]*self.funding_rate*p)
+            if self.funding_lookup is None:
+                # Legacy injected/test engine, never qualify this as exact funding.
+                if self.funding_rate is None:
+                    close(self.c,trade,trade["stop"],ts,None,True);return
+                trade=dict(trade,funding=trade["direction"]*self.funding_rate*p,funding_quality="TICK_ESTIMATE")
+            else:
+                rate,mark=self.funding_lookup(funding_at)
+                amount=trade["direction"]*rate*mark
+                self.c.execute("INSERT INTO funding_audit VALUES (%s,%s,%s,%s,'HISTORICAL_RATE_MARK_OPEN') ON CONFLICT DO NOTHING",(trade["id"],funding_at,rate,mark))
+                trade=dict(trade,funding=amount,funding_quality="HISTORICAL_RATE_MARK_PROXY")
         if close(self.c,trade,p,ts):return
         if ts>=funding_at-MINUTE:
             close_at(self.c,trade,p,ts,"FUNDING_GUARD")
+    def reject(self,ident,ts,reason):
+        self.c.execute("INSERT INTO rejected_ticks(received_ms,trade_id,event_ms,reason) VALUES (%s,%s,%s,%s)",(now(),ident,ts,reason))
+        self.invalidate(reason)
     def tick(self,t):
         c=self.c
         try:
@@ -289,26 +309,34 @@ class Engine:
         except (KeyError,TypeError,ValueError,ArithmeticError) as e:
             raise ValueError("Malformed trade") from e
         if not (ident and p>0 and q>0 and side in ("Buy","Sell")):raise ValueError("Malformed trade")
-        row=c.execute("INSERT INTO ticks VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(ident,ts,p,q,side)).fetchone()
-        if not row:return
         m=boundary("1",ts)
+        if now()-ts>30000 or ts-now()>5000 or ts<self.watermark or (self.last is not None and abs(p/self.last-1)>MAX_JUMP):
+            if c.execute("SELECT 1 FROM ticks WHERE id=%s",(ident,)).fetchone():return
         if now()-ts>30000 or ts-now()>5000:
-            self.invalidate("stale trade or local clock skew")
+            self.reject(ident,ts,"stale trade or local clock skew")
             return
         if ts<self.watermark:
             # A finalized profile was built without this trade. A traded (USED) profile keeps its state.
             c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
             older=m<boundary("1",self.watermark)
-            self.invalidate("late tick after observed market decision")
+            self.reject(ident,ts,"late tick after observed market decision")
             if older:
                 c.execute("UPDATE profiles SET state='UNKNOWN' WHERE state='SUSPENDED'")
             return
         if self.good and ts>=self.good[-1]+3*MINUTE:
-            self.invalidate("missing minute confirmation")
+            self.reject(ident,ts,"missing minute confirmation")
             return
         if self.last is not None and abs(p/self.last-1)>MAX_JUMP:
-            self.invalidate("implausible price jump")
+            self.reject(ident,ts,"implausible price jump")
             return
+        seq=t.get("seq")
+        if seq is not None and (isinstance(seq,bool) or not str(seq).isdigit() or int(seq)>=2**63):
+            self.reject(ident,ts,"invalid cross sequence");return
+        if any(t.get(k) is not None and not isinstance(t[k],bool) for k in ("BT","RPI")):
+            self.reject(ident,ts,"invalid execution flags");return
+        row=c.execute("INSERT INTO ticks(id,ts,p,q,side,seq,block_trade,rpi) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(ident,ts,p,q,side,int(seq) if seq is not None else None,t.get("BT"),t.get("RPI"))).fetchone()
+        if not row:return
+        c.execute("INSERT INTO market_checkpoint VALUES (true,%s,%s,%s) ON CONFLICT(singleton) DO UPDATE SET ts=excluded.ts,trade_id=excluded.trade_id,price=excluded.price WHERE market_checkpoint.ts<=excluded.ts",(ts,ident,p))
         prev=self.last if self.last is not None else p
         moved=self.last is None or p!=self.last
         self.last=p;self.watermark=ts
@@ -358,8 +386,14 @@ class Engine:
             if m<self.first:continue
             if c.execute("SELECT 1 FROM profiles WHERE minute=%s",(m,)).fetchone():continue
             _,o,high,low,close_,volume=k
-            rows=c.execute("SELECT p,q,side FROM ticks WHERE ts>=%s AND ts<%s ORDER BY ts,id",(m,m+MINUTE)).fetchall()
-            profile=cluster((r["p"],r["q"],r["side"]) for r in rows)
+            rows=c.execute("SELECT p,q,side,block_trade,rpi FROM ticks WHERE ts>=%s AND ts<%s ORDER BY ts,id",(m,m+MINUTE)).fetchall()
+            values=[(r["p"],r["q"],r["side"]) for r in rows]
+            profile=cluster(values)
+            observed=sum((r["q"] for r in rows),D(0))
+            block=sum((r["q"] for r in rows if r["block_trade"]),D(0))
+            rpi=sum((r["q"] for r in rows if r["rpi"]),D(0))
+            valid=(profile is None and volume==0) or (profile is not None and observed==volume and min(profile["bins"])==low and max(profile["bins"])==high)
+            c.execute("INSERT INTO minute_quality VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(minute) DO UPDATE SET status=excluded.status,expected_volume=excluded.expected_volume,observed_volume=excluded.observed_volume,block_volume=excluded.block_volume,rpi_volume=excluded.rpi_volume,trade_count=excluded.trade_count,detail=excluded.detail",(m,"MATCH" if valid else "MISMATCH",volume,observed,block,rpi,len(rows),"strict all-trade volume and range"))
             if profile is None and volume==0:
                 pass  # A minute without trades is consistent and contiguous; it has no POC.
             elif (not profile or profile["buy"]+profile["sell"]!=volume or
@@ -405,6 +439,8 @@ def cleanup(c,cfg,stop=None,batch=20000):
           ("gaps","DELETE FROM gaps WHERE ctid IN (SELECT ctid FROM gaps WHERE ts<%s LIMIT %s)",
            t-int(max(7,r["gap_retention_days"])*DAY)))
     removed={}
+    # Audit rejection history is bounded independently of raw ticks.
+    c.execute("DELETE FROM rejected_ticks WHERE received_ms<%s",(t-90*DAY,))
     for name,sql,before in jobs:
         n=0
         while not (stop and stop.is_set()):
@@ -463,10 +499,10 @@ def run(stop):
                 ws=websocket.create_connection(cfg["ws"],timeout=5)
                 ws.send(json.dumps({"op":"subscribe","args":["publicTrade.NOTUSDT","tickers.NOTUSDT",*["kline."+tf+".NOTUSDT" for tf in INTERVALS]]}))
                 engine=Engine(c,policy,klines=lambda a,b:minute_klines(cfg,a,b),
-                              catch_up=lambda tf:backfill_tf(c,cfg,tf,stop))
+                              catch_up=lambda tf:backfill_tf(c,cfg,tf,stop),funding_lookup=lambda at:historical_funding(cfg,at))
                 last=now();last_ping=0;last_trade=now()
                 setting(c,"status","WARMUP")
-                delay=1
+                connected_at=time.monotonic()
                 while not stop.is_set():
                     heartbeat()
                     if now()-last_ping>15000:ws.send(json.dumps({"op":"ping"}));last_ping=now()
@@ -490,6 +526,7 @@ def run(stop):
                         engine.finalize()
                     if engine.requires_reconnect:
                         raise RuntimeError("market integrity recovery")
+                    if len(engine.good)>=policy.warmup and time.monotonic()-connected_at>=600:delay=1
                 gap(c,"service stop",policy)
         except Exception as e:
             LOG.error("engine recovery: %s",safe(e,cfg))
@@ -498,7 +535,8 @@ def run(stop):
                 with db(cfg) as c:
                     if c.execute("SELECT pg_try_advisory_lock(924301) AS ok").fetchone()["ok"]:gap(c,"stream/database failure",policy)
             except Exception:pass
-            stop.wait(delay);delay=min(60,delay*2)
+            import random
+            stop.wait(delay+random.uniform(0,min(delay*.2,5)));delay=min(60,delay*2)
         finally:
             if ws:
                 try:ws.close()

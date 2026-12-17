@@ -254,3 +254,19 @@ class DBTests(unittest.TestCase):
         self.c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,closed_ms,exit,reason,gain) VALUES (0,1,1,100,102,97,.018,100,.00055,.0002,60001,102,'TARGET',.018889)")
         self.assertIn("Чистый PnL: 1.8889 USDT",stats(self.c))
         self.assertIn("Сделок: 0",stats(self.c,70000))
+
+    def test_invalid_tick_does_not_poison_checkpoint(self):
+        from unittest.mock import patch
+        with patch("not_service.now",return_value=70000):
+            e=self.engine(None)
+            e.tick({"i":"ok","T":70000,"p":"1","v":"1","S":"Buy","seq":10,"BT":False,"RPI":True})
+            e.tick({"i":"bad","T":70001,"p":"1.5","v":"1","S":"Buy"})
+        self.assertEqual(self.c.execute("SELECT count(*) n FROM ticks").fetchone()["n"],1)
+        self.assertEqual(self.c.execute("SELECT ts FROM market_checkpoint").fetchone()["ts"],70000)
+        self.assertEqual(self.c.execute("SELECT trade_id FROM rejected_ticks").fetchone()["trade_id"],"bad")
+    def test_missing_current_candle_not_accepted(self):
+        r,_=self.replay(self.candles([99]*5))
+        self.assertEqual(r["exit_quality"],"SYNTHETIC_STOP")
+    def test_boundary_target_not_verified(self):
+        r,_=self.replay(self.candles([99]*6,[103,101,101,101,101,101]))
+        self.assertEqual(r["exit_quality"],"BOUNDARY_AMBIGUOUS")

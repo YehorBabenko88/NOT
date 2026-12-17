@@ -30,6 +30,10 @@ def stats(c,since=0):
         count(*) FILTER(WHERE direction=1) longs,count(*) FILTER(WHERE direction=-1) shorts,
         count(*) FILTER(WHERE reason='TARGET') targets,count(*) FILTER(WHERE reason='STOP') stops,
         count(*) FILTER(WHERE reason='OUTAGE_STOP') outages,count(*) FILTER(WHERE reason='FUNDING_GUARD') guards,
+        count(*) FILTER(WHERE exit_quality IN ('BOUNDARY_AMBIGUOUS','SYNTHETIC_STOP','OHLC_BOTH')) uncertain,
+        count(*) FILTER(WHERE exit_quality='LEGACY') legacy,
+        count(*) FILTER(WHERE exit_quality='TICK_MODEL') tick_n,
+        coalesce(sum(pnl) FILTER(WHERE exit_quality='TICK_MODEL' AND funding_quality='NONE'),0) tick_pnl,
         coalesce(avg((closed_ms-opened_ms)/60000.0),0) minutes,
         coalesce(avg(gain)*100,0) avg_pct,coalesce((SELECT max(peak-eq) FROM peaks),0) dd
         FROM closed""",(since,)).fetchone()
@@ -41,7 +45,8 @@ def stats(c,since=0):
             f"Учтённый funding: {r['funding']:.4f} USDT\nЧистый PnL: {r['pnl']:.4f} USDT\n"
             f"Средняя сделка: {r['avg_pct']:.3f}% / {r['minutes']:.1f} мин\n"
             f"Profit factor: {pf}\nМакс. просадка: {r['dd']:.4f} USDT\n"
-            f"TP: {r['targets']} | SL: {r['stops']} | Аварийный SL: {r['outages']} | Funding guard: {r['guards']}")
+            f"TP: {r['targets']} | SL: {r['stops']} | Аварийный SL: {r['outages']} | Funding guard: {r['guards']}\n"
+            f"Неопределённые/синтетические: {r['uncertain']} | Legacy: {r['legacy']}\nТиковая модель: {r['tick_n']} | PnL без funding: {r['tick_pnl']:.4f} USDT")
 def loop(cfg,stop):
     base="https://api.telegram.org/bot"+cfg["telegram_token"]+"/"
     chat=int(cfg["telegram_chat_id"]); user=int(cfg["telegram_user_id"])
@@ -86,7 +91,9 @@ def loop(cfg,stop):
                                 q=c.execute("SELECT state,count(*) n FROM profiles GROUP BY state ORDER BY state").fetchall()
                                 z=c.execute("SELECT relname t,pg_total_relation_size(relid) b FROM pg_stat_user_tables WHERE relname IN ('ticks','clusters','profiles','candles','trades') ORDER BY relname").fetchall()
                                 k=c.execute("SELECT value FROM settings WHERE key='cleanup'").fetchone()
-                                response=("Событий восстановления: "+str(g)+"\nИсторические пропуски: "+str(h)+"\nPOC: "+str(q)+
+                                audit=c.execute("SELECT status,count(*) n FROM minute_quality GROUP BY status").fetchall()
+                                rejected=c.execute("SELECT reason,count(*) n FROM rejected_ticks GROUP BY reason ORDER BY n DESC LIMIT 10").fetchall()
+                                response=("Событий восстановления: "+str(g)+"\nКачество минут: "+str(audit)+"\nОтклонённые тики: "+str(rejected)+"\nИсторические пропуски: "+str(h)+"\nPOC: "+str(q)+
                                           "\nРазмер таблиц, МБ: "+", ".join(f"{r['t']}={r['b']/1048576:.1f}" for r in z)+
                                           "\nПоследняя очистка: "+(k["value"] if k else "ещё не выполнялась"))
                             elif cmd in ("Сделка","/trade"):

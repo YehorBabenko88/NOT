@@ -67,4 +67,12 @@ class CoreTests(unittest.TestCase):
         p=Policy();t=candidate(D(100),D(98),p);t["funding_at"]=None
         self.assertEqual(settle_outage(t,[(0,D(100),D(100.5),D(97.9),D(98))],p,0)["reason"],"TARGET")
         self.assertEqual(settle_outage(t,[(0,D(100),D(104),D(97.9),D(98))],p,0)["reason"],"STOP")
+    def test_partial_outage_boundary_is_uncertain(self):
+        p=Policy();t=candidate(D(100),D(102),p)
+        row=(0,D(100),D(103),D(99),D(100))
+        result=replay_interval(t,[row],p,30000,60000)
+        self.assertEqual(result["quality"],"BOUNDARY_AMBIGUOUS")
+        self.assertEqual(result["reason"],"OUTAGE_AMBIGUOUS")
+        self.assertLess(result["gain"],0)
+        self.assertEqual(replay_interval(t,[row],p,0,60000)["quality"],"OHLC_REPLAY")
 if __name__=="__main__":unittest.main()

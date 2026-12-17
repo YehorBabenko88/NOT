@@ -32,3 +32,21 @@ ALTER TABLE trades ADD COLUMN IF NOT EXISTS context jsonb NOT NULL DEFAULT '{}':
 
 CREATE TABLE IF NOT EXISTS history_gaps(tf text NOT NULL,start_ms bigint NOT NULL,end_ms bigint NOT NULL,missing_count integer NOT NULL,checked_ms bigint NOT NULL,PRIMARY KEY(tf,start_ms,end_ms));
 ALTER TABLE trades ADD COLUMN IF NOT EXISTS unmonitored_ms bigint;
+
+-- Audit quality is explicit; existing rows are not retroactively called verified.
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS exit_quality text NOT NULL DEFAULT 'LEGACY';
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS funding_quality text NOT NULL DEFAULT 'NONE';
+ALTER TABLE ticks ADD COLUMN IF NOT EXISTS seq bigint;
+ALTER TABLE ticks ADD COLUMN IF NOT EXISTS block_trade boolean;
+ALTER TABLE ticks ADD COLUMN IF NOT EXISTS rpi boolean;
+CREATE TABLE IF NOT EXISTS market_checkpoint (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), ts bigint NOT NULL, trade_id text NOT NULL, price numeric NOT NULL);
+CREATE TABLE IF NOT EXISTS rejected_ticks (
+ id bigserial PRIMARY KEY, received_ms bigint NOT NULL, trade_id text, event_ms bigint, reason text NOT NULL);
+CREATE INDEX IF NOT EXISTS rejected_ticks_received ON rejected_ticks(received_ms);
+CREATE TABLE IF NOT EXISTS minute_quality (
+ minute bigint PRIMARY KEY, status text NOT NULL, expected_volume numeric, observed_volume numeric,
+ block_volume numeric, rpi_volume numeric, trade_count bigint, detail text);
+CREATE TABLE IF NOT EXISTS funding_audit (
+ trade_id bigint NOT NULL REFERENCES trades(id), settlement_ms bigint NOT NULL, rate numeric NOT NULL,
+ mark_proxy numeric NOT NULL, source text NOT NULL, PRIMARY KEY(trade_id,settlement_ms));
