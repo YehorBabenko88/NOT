@@ -66,18 +66,185 @@ class DBTests(unittest.TestCase):
             tick(start+10*MINUTE+7000,98,1,"target")
             self.assertEqual(self.c.execute("SELECT reason FROM trades").fetchone()["reason"],"TARGET")
             self.assertGreaterEqual(self.c.execute("SELECT gain FROM trades").fetchone()["gain"],Policy().minimum)
-    def test_outage_position_stop(self):
+    def open_trade(self,**extra):
         from psycopg.rows import dict_row
-        from not_service import gap
-        from not_core import Policy
         self.c.row_factory=dict_row
         self.c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (0,102,102,1,1,0,'USED')")
-        self.c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip) VALUES (0,1,1,100,102,97,.018,100,.00055,.0002)")
-        gap(self.c,"simulated outage",Policy())
-        r=self.c.execute("SELECT reason,gain,closed_ms FROM trades").fetchone()
+        cols=dict(source_minute=0,opened_ms=1000,direction=1,entry=100,target=102,stop=97,potential=.018,notional=100,fee=.00055,slip=.0002,funding_at=10**12)
+        cols.update(extra)
+        self.c.execute("INSERT INTO trades(%s) VALUES (%s)"%(",".join(cols),",".join(["%s"]*len(cols))),list(cols.values()))
+    def engine(self,clock,klines=None):
+        from not_service import Engine
+        from not_core import Policy
+        from psycopg.rows import dict_row
+        self.c.row_factory=dict_row
+        e=Engine(self.c,Policy(),klines=klines);e.next_funding=None
+        return e
+    def test_outage_marks_position_unmonitored(self):
+        from not_service import gap
+        self.open_trade()
+        self.c.execute("INSERT INTO ticks VALUES ('a',5000,100,1,'Buy')")
+        gap(self.c,"simulated outage")
+        gap(self.c,"second outage")
+        r=self.c.execute("SELECT closed_ms,unmonitored_ms FROM trades").fetchone()
+        self.assertIsNone(r["closed_ms"])
+        self.assertEqual(r["unmonitored_ms"],5000)   # earliest unobserved moment is kept
+    def replay(self,rows,funding_at=10**12,until=None):
+        from unittest.mock import patch
+        from not_service import gap
+        from not_core import MINUTE
+        self.open_trade(funding_at=funding_at)
+        self.c.execute("INSERT INTO ticks VALUES ('a',5000,100,1,'Buy')")
+        gap(self.c,"outage")
+        ts=until or 5*MINUTE+1000
+        calls=[]
+        def klines(a,b):
+            calls.append((a,b));return rows
+        with patch("not_service.now",return_value=ts):
+            e=self.engine(None,klines)
+            e.tick({"i":"b","T":ts,"p":"100","v":"1","S":"Buy"})
+        return self.c.execute("SELECT * FROM trades").fetchone(),calls
+    def candles(self,lows,highs=None):
+        from decimal import Decimal as D
+        from not_core import MINUTE
+        return [[i*MINUTE,D(100),D(highs[i] if highs else 101),D(l),D(100),D(1)] for i,l in enumerate(lows)]
+    def test_replay_survives(self):
+        r,calls=self.replay(self.candles([99,99,98,99,99,99]))
+        self.assertEqual(calls,[(0,5*60000+1000)])
+        self.assertIsNone(r["closed_ms"]);self.assertIsNone(r["unmonitored_ms"])
+    def test_replay_stop_during_outage(self):
+        r,_=self.replay(self.candles([99,99,96,99,99,99]))
+        self.assertEqual((r["reason"],r["closed_ms"]),("STOP",2*60000))
+        self.assertIsNone(r["unmonitored_ms"])
+    def test_replay_target_during_outage(self):
+        r,_=self.replay(self.candles([99]*6,[101,101,101,102,101,101]))
+        self.assertEqual((r["reason"],r["closed_ms"]),("TARGET",3*60000))
+        self.assertGreater(r["gain"],0)
+    def test_replay_missing_exchange_data(self):
+        rows=self.candles([99]*6);del rows[2]
+        r,_=self.replay(rows)
         self.assertEqual(r["reason"],"OUTAGE_STOP")
-        self.assertLess(r["gain"],0)
-        self.assertIsNotNone(r["closed_ms"])
+    def test_replay_failure_keeps_position(self):
+        from not_core import MINUTE
+        def boom(a,b):raise ConnectionError("no route")
+        from unittest.mock import patch
+        from not_service import gap
+        self.open_trade();self.c.execute("INSERT INTO ticks VALUES ('a',5000,100,1,'Buy')");gap(self.c,"outage")
+        with patch("not_service.now",return_value=MINUTE*3):
+            e=self.engine(None,boom)
+            with self.assertRaises(ConnectionError):
+                with self.c.transaction():e.tick({"i":"b","T":MINUTE*3,"p":"100","v":"1","S":"Buy"})
+        r=self.c.execute("SELECT closed_ms,unmonitored_ms FROM trades").fetchone()
+        self.assertIsNone(r["closed_ms"]);self.assertEqual(r["unmonitored_ms"],5000)
+    def test_funding_missed_charges_funding(self):
+        from unittest.mock import patch
+        from decimal import Decimal as D
+        self.open_trade(funding_at=60000)
+        with patch("not_service.now",return_value=61000):
+            e=self.engine(None);e.funding_rate=D("0.001")
+            e.tick({"i":"f","T":61000,"p":"100","v":"1","S":"Buy"})
+        r=self.c.execute("SELECT * FROM trades").fetchone()
+        self.assertEqual(r["reason"],"FUNDING_GUARD")
+        self.assertEqual(r["funding"],D("0.1"))   # long pays rate*price
+        self.assertLess(r["gain"],D("-0.001"))
+    def test_funding_guard_before_settlement(self):
+        from unittest.mock import patch
+        self.open_trade(funding_at=120000)
+        with patch("not_service.now",return_value=61000):
+            self.engine(None).tick({"i":"g","T":61000,"p":"100.5","v":"1","S":"Buy"})
+        r=self.c.execute("SELECT * FROM trades").fetchone()
+        self.assertEqual((r["reason"],r["funding"]),("FUNDING_GUARD",0))
+    def test_late_tick_keeps_used_profile(self):
+        from unittest.mock import patch
+        self.open_trade(funding_at=10**9)
+        with patch("not_service.now",return_value=70000):
+            e=self.engine(None)
+            e.tick({"i":"x1","T":65000,"p":"100","v":"1","S":"Buy"})
+            e.tick({"i":"x2","T":100,"p":"100","v":"1","S":"Buy"})
+        self.assertTrue(e.requires_reconnect)
+        self.assertEqual(self.c.execute("SELECT state FROM profiles WHERE minute=0").fetchone()["state"],"USED")
+    def test_malformed_and_implausible_data(self):
+        from unittest.mock import patch
+        with patch("not_service.now",return_value=70000):
+            e=self.engine(None)
+            for bad in ({"i":"m","T":70000,"p":"NaN","v":"1","S":"Buy"},{"i":"m","T":70000,"p":"1","v":"Infinity","S":"Buy"},
+                        {"i":"m","T":70000,"p":"1","v":"1","S":"?"},{"T":70000,"p":"1","v":"1","S":"Buy"},{"i":"m","T":"x","p":"1","v":"1","S":"Buy"}):
+                with self.assertRaises(ValueError):
+                    with self.c.transaction():e.tick(bad)
+            e.tick({"i":"j1","T":70000,"p":"1","v":"1","S":"Buy"})
+            self.assertFalse(e.requires_reconnect)
+            e.tick({"i":"j2","T":70001,"p":"1.5","v":"1","S":"Buy"})
+            self.assertTrue(e.requires_reconnect)
+            with self.assertRaises(ValueError):
+                e.confirm("1",{"start":60000,"confirm":True,"open":"1","high":"0.9","low":"0.8","close":"1","volume":"1"})
+            e.ticker({"nextFundingTime":"garbage","fundingRate":"0.9"})
+            self.assertIsNone(e.funding_rate)
+            e.ticker({"nextFundingTime":str(70000+3600000),"fundingRate":"0.0001"})
+            self.assertEqual(e.next_funding,70000+3600000)
+    def test_zero_volume_minute_is_contiguous(self):
+        from unittest.mock import patch
+        from not_core import MINUTE
+        clock=[10*MINUTE]
+        with patch("not_service.now",side_effect=lambda:clock[0]):
+            e=self.engine(None)
+            for i,(vol,trades) in enumerate(((1,[("q1","1")]),(0,[]),(1,[("q2","1")]))):
+                m=(11+i)*MINUTE
+                for ident,p in trades:
+                    clock[0]=m+1000;e.tick({"i":ident,"T":m+1000,"p":p,"v":"1","S":"Buy"})
+                clock[0]=m+MINUTE
+                e.confirm("1",{"start":m,"confirm":True,"open":"1","high":"1","low":"1","close":"1","volume":str(vol)})
+                clock[0]+=4000;e.finalize()
+        self.assertFalse(e.requires_reconnect)
+        self.assertEqual(list(e.good),[11*MINUTE,12*MINUTE,13*MINUTE])
+    def test_refresh_levels_and_crosses(self):
+        from psycopg.rows import dict_row
+        from not_service import refresh
+        self.c.row_factory=dict_row
+        h=3600000
+        # Hourly highs 5,9,7,6 then a lower bar; 1m candles after the last hour reach 8.
+        for i,(hi,lo) in enumerate(((5,1),(9,2),(7,3),(6,4),(5.5,4.5))):
+            self.c.execute("INSERT INTO candles VALUES ('60',%s,%s,%s,%s,%s,1)",(i*h,lo,hi,lo,lo))
+        self.c.execute("INSERT INTO candles VALUES ('1',%s,5,8,4.9,5,1)",(5*h,))
+        refresh(self.c,"60")
+        highs=sorted(float(r["price"]) for r in self.c.execute("SELECT price FROM levels WHERE tf='60' AND kind='HIGH'"))
+        self.assertEqual(highs,[9.0])   # 7,6,5.5 lie inside the later range 4.5..8
+        for i in range(30):
+            self.c.execute("INSERT INTO candles VALUES ('5',%s,1,%s,1,%s,1)",(i*300000,200,100 if i<29 else 1))
+        refresh(self.c,"5")
+        self.c.execute("INSERT INTO candles VALUES ('5',%s,1,200,1,200,1)",(30*300000,))
+        refresh(self.c,"5")
+        data=self.c.execute("SELECT data FROM analytics WHERE tf='5'").fetchone()["data"]
+        self.assertIn(["SMA","9","UP"],data["price_cross"])
+    def test_volume_mismatch_invalidates(self):
+        from unittest.mock import patch
+        from not_core import MINUTE
+        clock=[10*MINUTE]
+        with patch("not_service.now",side_effect=lambda:clock[0]):
+            e=self.engine(None);m=11*MINUTE
+            clock[0]=m+1000;e.tick({"i":"v1","T":m+1000,"p":"1","v":"2","S":"Sell"})
+            clock[0]=m+MINUTE
+            e.confirm("1",{"start":m,"confirm":True,"open":"1","high":"1","low":"1","close":"1","volume":"3"})
+            clock[0]+=4000;e.finalize()
+        self.assertTrue(e.requires_reconnect)
+        self.assertEqual(self.c.execute("SELECT reason FROM gaps").fetchone()["reason"],"minute volume or price range mismatch")
+    def test_cleanup(self):
+        from unittest.mock import patch
+        from not_service import cleanup
+        day=86400000;t=100*day
+        self.open_trade()
+        self.c.execute("UPDATE trades SET closed_ms=2,exit=97,reason='STOP',gain=-0.03")
+        self.c.execute("INSERT INTO ticks SELECT 'old'||g,%s-2*day-g,1,1,'Buy' FROM generate_series(1,50) g".replace("%s-2*day",str(t-2*day)))
+        self.c.execute("INSERT INTO ticks VALUES ('new',%s,1,1,'Buy')",(t-1000,))
+        self.c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (60000,1,1,1,1,0,'TOUCHED'),(120000,1,1,1,1,0,'UNKNOWN'),(180000,1,1,1,1,0,'OPEN'),(240000,1,1,1,1,0,'SUSPENDED'),(%s,1,1,1,1,0,'TOUCHED')",(t-day,))
+        self.c.execute("INSERT INTO clusters SELECT minute,1,1,0 FROM profiles")
+        self.c.execute("INSERT INTO gaps(ts,reason) VALUES (1,'old'),(%s,'new')",(t,))
+        with patch("not_service.now",return_value=t):
+            removed=cleanup(self.c,{},batch=7)
+        self.assertEqual(removed,{"ticks":50,"clusters":4,"profiles":2,"gaps":1})
+        self.assertEqual(self.c.execute("SELECT count(*) n FROM ticks").fetchone()["n"],1)
+        self.assertEqual([r["minute"] for r in self.c.execute("SELECT minute FROM profiles ORDER BY minute")],[0,180000,240000,t-day])
+        self.assertEqual([r["minute"] for r in self.c.execute("SELECT minute FROM clusters ORDER BY minute")],[0,t-day])
+        self.assertIn('"ticks": 50',self.c.execute("SELECT value FROM settings WHERE key='cleanup'").fetchone()["value"])
 
     def test_stats(self):
         from psycopg.rows import dict_row

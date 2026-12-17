@@ -77,6 +77,34 @@ def exit_trade(trade, price, policy, outage=False):
                       trade.get("funding",ZERO))
     return dict(exit=exit, reason=reason, gain=gain)
 
+def settle_outage(trade, candles, policy, since):
+    """Replay an unmonitored interval with exchange 1m OHLC: (start,o,h,l,c) ascending.
+    Conservative: a candle reaching both stop and target is a STOP; an open beyond
+    the stop fills at that open; the funding guard exits at the open of the minute
+    before settlement. Returns None if the position survives the interval.
+    Coverage (contiguous minutes) must be checked by the caller."""
+    direction, stop, target = trade["direction"], trade["stop"], trade["target"]
+    funding_at = trade.get("funding_at")
+    for start, o, h, l, c in candles:
+        at = max(start, since)
+        if funding_at and start >= funding_at - MINUTE:
+            result = exit_trade(trade, o, policy)
+            if result is None:
+                exit = execution(o, direction, policy, False)
+                result = dict(exit=exit, reason="FUNDING_GUARD",
+                              gain=net_return(trade["entry"], exit, direction, policy.fee))
+            return dict(result, ts=at)
+        result = exit_trade(trade, o, policy)
+        if result is None:
+            worst, best = (l, h) if direction == 1 else (h, l)
+            if direction*(worst-stop) <= 0:
+                result = exit_trade(trade, stop, policy)
+            elif direction*(best-target) >= 0:
+                result = exit_trade(trade, target, policy)
+        if result:
+            return dict(result, ts=at)
+    return None
+
 def indicators(closes, periods=(9,20,50,100,200)):
     """Chronologically ordered closed candles only; SMA/EMA seeded by SMA."""
     values = list(map(D,closes))
@@ -96,7 +124,7 @@ def untouched_extrema(candles):
     Rows ordered oldest first: (start, high, low). O(n), not O(n^2)."""
     hi = lo = None
     out = []
-    for t,h,l in reversed(candles):
+    for t,h,l in reversed(list(candles)):
         if hi is None or h > hi:
             out.append((t,"HIGH",h))
         if lo is None or l < lo:

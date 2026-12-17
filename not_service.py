@@ -9,13 +9,16 @@ import websocket
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from not_core import Policy, cluster, candidate, exit_trade, indicators, untouched_extrema, target_bounds, MINUTE
+from not_core import Policy, cluster, candidate, exit_trade, execution, net_return, settle_outage, indicators, untouched_extrema, target_bounds, MINUTE
 
 ROOT=Path(__file__).resolve().parent
 CFG=Path(os.environ.get("NOT_CONFIG",str(ROOT/"config.json")))
 LOG=logging.getLogger("not")
 INTERVALS=("1","3","5","15","30","60","120","240","360","720","D","W","M")
 PERIODS=(9,20,50,100,200)
+HOUR=3600000;DAY=86400000
+REPLAY_LIMIT=7*DAY      # longest outage a position is replayed through with exchange 1m OHLC
+MAX_JUMP=D("0.2")       # consecutive trades further apart are treated as corrupt data
 
 def now(): return time.time_ns()//1000000
 _last_beat=0
@@ -39,29 +42,49 @@ def next_boundary(tf,t):
         dt=datetime.fromtimestamp(t/1000,timezone.utc)
         return int(dt.replace(year=dt.year+(dt.month==12),month=dt.month%12+1,day=1).timestamp()*1000)
     return t+({"D":86400000,"W":604800000}.get(tf) or int(tf)*MINUTE)
+def finite(x):
+    v=D(str(x))
+    if not v.is_finite():raise ValueError("non-finite number")
+    return v
+def ohlcv(row):
+    """Validated exchange candle [start,o,h,l,c,v]; raises ValueError on malformed or inconsistent data."""
+    try:
+        t=int(row[0]);o,h,l,c,v=(finite(x) for x in row[1:6])
+    except (KeyError,IndexError,TypeError,ValueError,ArithmeticError) as e:
+        raise ValueError("malformed candle") from e
+    if not (0<l<=min(o,c) and max(o,c)<=h and v>=0):raise ValueError("inconsistent candle")
+    return [t,o,h,l,c,v]
 def rest(cfg,path,**params):
     params.update(category="linear",symbol="NOTUSDT")
     for attempt in range(5):
+        heartbeat()
         try:
             r=requests.get(cfg["rest"]+"/v5/market/"+path,params=params,timeout=(5,15))
             r.raise_for_status()
             j=r.json()
-            if j["retCode"]!=0: raise RuntimeError("Bybit retCode "+str(j["retCode"]))
-            return j["result"]
-        except (requests.RequestException,RuntimeError,ValueError):
+            if j.get("retCode")!=0: raise RuntimeError("Bybit retCode "+str(j.get("retCode")))
+            result=j["result"]
+            if not isinstance(result,dict):raise ValueError("Bybit result is not an object")
+            return result
+        except (requests.RequestException,RuntimeError,ValueError,KeyError,TypeError):
             if attempt==4: raise
             time.sleep(2**attempt)
 def db(cfg): return psycopg.connect(cfg["dsn"],row_factory=dict_row,autocommit=True,options="-c statement_timeout=60000 -c lock_timeout=15000",keepalives_idle=30,keepalives_interval=10,keepalives_count=3)
 def setting(c,k,v):
     c.execute("INSERT INTO settings VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,str(v)))
 def candle(c,tf,row):
-    c.execute("INSERT INTO candles VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",(tf,int(row[0]),*[D(x) for x in row[1:6]]))
+    c.execute("INSERT INTO candles VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",(tf,*ohlcv(row)))
 def store_window(c,tf,pos,upper,rows):
     expected=set()
     t=pos
     while t<upper:
         expected.add(t);t=next_boundary(tf,t)
-    actual={int(row[0]):row for row in rows if pos<=int(row[0])<upper}
+    actual={}
+    for row in rows:
+        # A malformed or inconsistent row is not stored; it stays a tracked gap and is revisited.
+        try:row=ohlcv(row)
+        except ValueError:continue
+        if row[0] in expected:actual[row[0]]=row
     for row in actual.values():candle(c,tf,row)
     missing=len(expected-actual.keys())
     if missing:
@@ -69,6 +92,25 @@ def store_window(c,tf,pos,upper,rows):
     else:
         c.execute("DELETE FROM history_gaps WHERE tf=%s AND start_ms=%s AND end_ms=%s",(tf,pos,upper))
     return missing
+def backfill_tf(c,cfg,tf,stop=None,launch=None):
+    """Forward paginated history for one interval from the durable cursor up to the last closed bar."""
+    end=boundary(tf,now())
+    saved=c.execute("SELECT next_ms FROM history_cursor WHERE tf=%s",(tf,)).fetchone()
+    if saved:pos=saved["next_ms"]
+    elif launch is not None:pos=boundary(tf,launch)
+    else:return
+    while pos<end and not (stop and stop.is_set()):
+        # Forward checkpoint; window <= 1000 native candles, REST returns reverse order.
+        upper=min(end,pos+1000*({"D":86400000,"W":604800000,"M":2419200000}.get(tf) or int(tf)*MINUTE))
+        upper=boundary(tf,upper)
+        if upper<=pos: upper=min(end,next_boundary(tf,pos))
+        rows=rest(cfg,"kline",interval=tf,start=pos,end=upper-1,limit=1000)["list"]
+        with c.transaction():
+            store_window(c,tf,pos,upper,rows)
+            c.execute("INSERT INTO history_cursor VALUES (%s,%s) ON CONFLICT(tf) DO UPDATE SET next_ms=greatest(history_cursor.next_ms,excluded.next_ms)",(tf,upper))
+        pos=upper
+        heartbeat()
+        time.sleep(.12)
 def backfill(c,cfg,stop):
     info=rest(cfg,"instruments-info")["list"][0]
     if info["status"]!="Trading": raise RuntimeError("NOTUSDT not trading")
@@ -76,21 +118,7 @@ def backfill(c,cfg,stop):
     for tf in INTERVALS:
         heartbeat()
         setting(c,"history_progress",tf)
-        end=boundary(tf,now())
-        saved=c.execute("SELECT next_ms FROM history_cursor WHERE tf=%s",(tf,)).fetchone()
-        pos=saved["next_ms"] if saved else boundary(tf,launch)
-        while pos<end and not stop.is_set():
-            # Forward checkpoint; window <= 1000 native candles, REST returns reverse order.
-            upper=min(end,pos+1000*({"D":86400000,"W":604800000,"M":2419200000}.get(tf) or int(tf)*MINUTE))
-            upper=boundary(tf,upper)
-            if upper<=pos: upper=min(end,next_boundary(tf,pos))
-            rows=rest(cfg,"kline",interval=tf,start=pos,end=upper-1,limit=1000)["list"]
-            with c.transaction():
-                store_window(c,tf,pos,upper,rows)
-                c.execute("INSERT INTO history_cursor VALUES (%s,%s) ON CONFLICT(tf) DO UPDATE SET next_ms=greatest(history_cursor.next_ms,excluded.next_ms)",(tf,upper))
-            pos=upper
-            heartbeat()
-            time.sleep(.12)
+        backfill_tf(c,cfg,tf,stop,launch)
         if stop.is_set(): return
     # Revisit oldest unverified windows, bounded work per reconnect.
     for r in c.execute("SELECT tf,start_ms,end_ms FROM history_gaps ORDER BY checked_ms LIMIT 25").fetchall():
@@ -109,7 +137,20 @@ def annual(c):
         (array_agg(o ORDER BY start_ms))[1],max(h),min(l),(array_agg(c ORDER BY start_ms DESC))[1],sum(v)
         FROM candles WHERE tf='M' AND to_timestamp(start_ms/1000.0)<date_trunc('year',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
         GROUP BY 2 ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v""")
+def minute_klines(cfg,start,end):
+    """Exchange 1m candles with start in [start,end], ascending, including the current partial one."""
+    out={};pos=start
+    while pos<=end:
+        upper=min(end,pos+1000*MINUTE-1)
+        for row in rest(cfg,"kline",interval="1",start=pos,end=upper,limit=1000)["list"]:
+            try:row=ohlcv(row)
+            except ValueError:continue
+            if pos<=row[0]<=upper:out[row[0]]=row
+        pos=upper+1
+    return [out[k] for k in sorted(out)]
 def refresh(c,tf):
+    with c.transaction():_refresh(c,tf)
+def _refresh(c,tf):
     rows=c.execute("SELECT start_ms,h,l,c FROM candles WHERE tf=%s ORDER BY start_ms",(tf,)).fetchall() if tf in ("60","D","W","M","Y") else list(reversed(c.execute("SELECT start_ms,h,l,c FROM candles WHERE tf=%s ORDER BY start_ms DESC LIMIT 2000",(tf,)).fetchall()))
     if not rows:return
     # Avoid loading minute history into Python; EMA/SMA for latest 2000 closed bars is a documented approximation.
@@ -147,18 +188,27 @@ def refresh(c,tf):
         values=[x for x in (last["c"],lowhigh["lo"],lowhigh["hi"],recent["lo"],recent["hi"]) if x is not None]
         if lowhigh["lo"] is not None or recent["lo"] is not None:
             c.execute("DELETE FROM levels WHERE tf=%s AND price BETWEEN %s AND %s",(tf,min(values),max(values)))
-def close(c,trade,price,ts,policy,outage=False):
+def frozen(trade):
     # The fee/slippage model is frozen at entry even if config has changed.
-    p=Policy(fee=trade["fee"],slip=trade["slip"])
-    result=exit_trade(trade,price,p,outage)
-    if result:
-        c.execute("UPDATE trades SET closed_ms=%s,exit=%s,reason=%s,gain=%s WHERE id=%s AND closed_ms IS NULL",(ts,result["exit"],result["reason"],result["gain"],trade["id"]))
+    return Policy(fee=trade["fee"],slip=trade["slip"])
+def record(c,trade,result,ts):
+    c.execute("UPDATE trades SET closed_ms=%s,exit=%s,reason=%s,gain=%s,funding=%s,unmonitored_ms=NULL WHERE id=%s AND closed_ms IS NULL",
+              (ts,result["exit"],result["reason"],result["gain"],trade.get("funding") or 0,trade["id"]))
     return result
-def gap(c,reason,policy):
+def close(c,trade,price,ts,policy=None,outage=False):
+    result=exit_trade(trade,price,frozen(trade),outage)
+    return record(c,trade,result,ts) if result else None
+def close_at(c,trade,price,ts,reason):
+    """Unconditional modeled market exit at an observed price (funding guard)."""
+    pol=frozen(trade);x=execution(price,trade["direction"],pol,False)
+    g=net_return(trade["entry"],x,trade["direction"],pol.fee,trade.get("funding") or 0)
+    return record(c,trade,dict(exit=x,reason=reason,gain=g),ts)
+def gap(c,reason,policy=None):
+    """Market observation lost. An open position is NOT closed here: it is marked unmonitored
+    from the last processed trade and is replayed against exchange 1m OHLC on the next trade."""
     with c.transaction():
-        trade=c.execute("SELECT * FROM trades WHERE closed_ms IS NULL FOR UPDATE").fetchone()
-        if trade:close(c,trade,trade["stop"],now(),policy,True)
         last=c.execute("SELECT max(ts) AS ts FROM ticks").fetchone()["ts"]
+        c.execute("UPDATE trades SET unmonitored_ms=coalesce(unmonitored_ms,greatest(opened_ms,%s)) WHERE closed_ms IS NULL",(last,))
         start=boundary("1",min(last,now())) if last is not None else boundary("1",now())
         c.execute("UPDATE profiles SET state='SUSPENDED',suspended_ms=%s WHERE state='OPEN'",(start,))
         c.execute("INSERT INTO gaps(ts,reason) VALUES (%s,%s)",(now(),reason))
@@ -180,25 +230,74 @@ def reconcile_profiles(c,through):
         c.execute("UPDATE profiles SET state=CASE WHEN delta_poc BETWEEN %s AND %s THEN 'TOUCHED' ELSE 'OPEN' END,suspended_ms=NULL WHERE state='SUSPENDED' AND suspended_ms=%s",(lo,hi,start))
 
 class Engine:
-    def __init__(self,c,policy):
+    def __init__(self,c,policy,klines=None,catch_up=None):
         self.c=c;self.policy=policy;self.first=boundary("1",now())+MINUTE
         self.last=None;self.good=deque(maxlen=policy.warmup);self.pending={}
-        self.watermark=0;self.next_funding=None;self.requires_reconnect=False
+        self.watermark=0;self.next_funding=None;self.funding_rate=None;self.requires_reconnect=False
+        # klines(start,end) -> validated exchange 1m rows; catch_up(tf) -> REST fill from the history cursor.
+        self.klines=klines;self.catch_up=catch_up
     def invalidate(self,reason):
+        LOG.warning("market data invalidated: %s",reason)
         gap(self.c,reason,self.policy)
         self.good.clear();self.pending.clear();self.first=boundary("1",now())+MINUTE
         self.last=None;self.watermark=0;self.requires_reconnect=True
+    def ticker(self,data):
+        """Bybit tickers snapshot/delta. Implausible values are ignored, not trusted."""
+        t=now()
+        try:
+            nft=data.get("nextFundingTime")
+            if nft not in (None,"") and t-MINUTE<int(nft)<t+DAY:self.next_funding=int(nft)
+            fr=data.get("fundingRate")
+            if fr not in (None,"") and abs(finite(fr))<D("0.05"):self.funding_rate=finite(fr)
+        except (TypeError,ValueError,ArithmeticError):
+            LOG.warning("ignored malformed ticker update")
+    def settle(self,trade,ts):
+        """Replay the unmonitored interval of an open position through exchange 1m OHLC.
+        Returns True when the position was closed. Without complete data it falls back to
+        a modeled stop labelled OUTAGE_STOP; a REST failure propagates so the replay is retried."""
+        c=self.c;pol=frozen(trade);since=trade["unmonitored_ms"]
+        first=boundary("1",since);cur=boundary("1",ts)
+        if self.klines and cur-first<=REPLAY_LIMIT:
+            rows=self.klines(first,ts)
+            if [r[0] for r in rows if r[0]<cur]==list(range(first,cur,MINUTE)):
+                result=settle_outage(trade,[r[:5] for r in rows if r[0]<=cur],pol,since)
+                if result is None:
+                    c.execute("UPDATE trades SET unmonitored_ms=NULL WHERE id=%s",(trade["id"],))
+                    LOG.info("open paper position survived unmonitored interval")
+                    return False
+                record(c,trade,result,min(max(result["ts"],since),ts))
+                return True
+        record(c,trade,exit_trade(trade,trade["stop"],pol,True),ts)
+        return True
+    def manage(self,trade,p,ts):
+        if trade["unmonitored_ms"] is not None and self.settle(trade,ts):return
+        funding_at=trade["funding_at"]
+        if not funding_at:
+            close(self.c,trade,trade["stop"],ts,None,True);return
+        if ts>=funding_at:
+            # No trade arrived inside the guard minute: the settlement was not avoided.
+            if self.funding_rate is None:
+                close(self.c,trade,trade["stop"],ts,None,True);return
+            trade=dict(trade,funding=trade["direction"]*self.funding_rate*p)
+        if close(self.c,trade,p,ts):return
+        if ts>=funding_at-MINUTE:
+            close_at(self.c,trade,p,ts,"FUNDING_GUARD")
     def tick(self,t):
-        c=self.c;ts=int(t["T"]);p=D(t["p"]);q=D(t["v"])
-        if not (p>0 and q>0 and t["S"] in ("Buy","Sell")):raise ValueError("Malformed trade")
-        row=c.execute("INSERT INTO ticks VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(t["i"],ts,p,q,t["S"])).fetchone()
+        c=self.c
+        try:
+            ident=str(t["i"]);ts=int(t["T"]);p=finite(t["p"]);q=finite(t["v"]);side=t["S"]
+        except (KeyError,TypeError,ValueError,ArithmeticError) as e:
+            raise ValueError("Malformed trade") from e
+        if not (ident and p>0 and q>0 and side in ("Buy","Sell")):raise ValueError("Malformed trade")
+        row=c.execute("INSERT INTO ticks VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(ident,ts,p,q,side)).fetchone()
         if not row:return
         m=boundary("1",ts)
         if now()-ts>30000 or ts-now()>5000:
             self.invalidate("stale trade or local clock skew")
             return
         if ts<self.watermark:
-            c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s",(m,))
+            # A finalized profile was built without this trade. A traded (USED) profile keeps its state.
+            c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
             older=m<boundary("1",self.watermark)
             self.invalidate("late tick after observed market decision")
             if older:
@@ -207,22 +306,19 @@ class Engine:
         if self.good and ts>=self.good[-1]+3*MINUTE:
             self.invalidate("missing minute confirmation")
             return
-        prev=self.last or p;self.last=p;self.watermark=ts
-        c.execute("UPDATE profiles SET state='TOUCHED',touched_ms=%s WHERE state='OPEN' AND minute+60000<=%s AND delta_poc BETWEEN %s AND %s",(ts,ts,min(prev,p),max(prev,p)))
-        c.execute("DELETE FROM levels WHERE price BETWEEN %s AND %s",(min(prev,p),max(prev,p)))
+        if self.last is not None and abs(p/self.last-1)>MAX_JUMP:
+            self.invalidate("implausible price jump")
+            return
+        prev=self.last if self.last is not None else p
+        moved=self.last is None or p!=self.last
+        self.last=p;self.watermark=ts
+        if moved:
+            # An unchanged price cannot touch anything the previous trade did not already touch.
+            c.execute("UPDATE profiles SET state='TOUCHED',touched_ms=%s WHERE state='OPEN' AND minute+60000<=%s AND delta_poc BETWEEN %s AND %s",(ts,ts,min(prev,p),max(prev,p)))
+            c.execute("DELETE FROM levels WHERE price BETWEEN %s AND %s",(min(prev,p),max(prev,p)))
         trade=c.execute("SELECT * FROM trades WHERE closed_ms IS NULL FOR UPDATE").fetchone()
         if trade:
-            # Funding settlement is not assumed free: exit before the boundary.
-            if not trade["funding_at"] or ts>=trade["funding_at"]:
-                close(c,trade,p,ts,self.policy,True)
-            elif close(c,trade,p,ts,self.policy):
-                return
-            elif ts>=trade["funding_at"]-60000:
-                pol=Policy(fee=trade["fee"],slip=trade["slip"])
-                from not_core import execution,net_return
-                x=execution(p,trade["direction"],pol,False)
-                g=net_return(trade["entry"],x,trade["direction"],pol.fee)
-                c.execute("UPDATE trades SET closed_ms=%s,exit=%s,gain=%s,reason='FUNDING_GUARD' WHERE id=%s",(ts,x,g,trade["id"]))
+            self.manage(trade,p,ts)
             return
         if len(self.good)<self.policy.warmup or now()-ts>5000:return
         if not self.next_funding or self.next_funding-ts<120000:return
@@ -237,21 +333,23 @@ class Engine:
             context["cluster"]={k:str(v) for k,v in c.execute("SELECT delta,buy,sell,volume_poc FROM profiles WHERE minute=%s",(level["minute"],)).fetchone().items()}
             nearest=c.execute("SELECT tf,kind,price FROM levels ORDER BY abs(price-%s) LIMIT 10",(p,)).fetchall()
             context["nearest_levels"]=[{k:str(v) for k,v in r.items()} for r in nearest]
+            context["funding_rate"]=str(self.funding_rate) if self.funding_rate is not None else None
             c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,funding_at,context) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(level["minute"],ts,signal["direction"],signal["entry"],signal["target"],signal["stop"],signal["potential"],self.policy.notional,self.policy.fee,self.policy.slip,self.next_funding,Jsonb(context)))
             c.execute("UPDATE profiles SET state='USED' WHERE minute=%s",(level["minute"],))
             break
     def confirm(self,tf,k):
-        if not k["confirm"]:return
-        m=int(k["start"])
-        candle(self.c,tf,[m,k["open"],k["high"],k["low"],k["close"],k["volume"]])
+        if not k.get("confirm"):return
+        row=ohlcv([k["start"],k["open"],k["high"],k["low"],k["close"],k["volume"]])
+        m=row[0]
+        if boundary(tf,m)!=m:raise ValueError("kline start not on interval boundary")
+        candle(self.c,tf,row)
         self.c.execute("UPDATE history_cursor SET next_ms=%s WHERE tf=%s AND next_ms=%s",(next_boundary(tf,m),tf,m))
         if tf=="1":
-            self.pending[m]=(k,now()+3000)
-        else:
-            refresh(self.c,tf)
-            if tf=="M":
-                annual(self.c)
-                refresh(self.c,"Y")
+            self.pending[m]=(row,now()+3000)
+        refresh(self.c,tf)
+        if tf=="M":
+            annual(self.c)
+            refresh(self.c,"Y")
     def finalize(self):
         c=self.c
         for m,(k,due) in sorted(list(self.pending.items())):
@@ -259,32 +357,87 @@ class Engine:
             del self.pending[m]
             if m<self.first:continue
             if c.execute("SELECT 1 FROM profiles WHERE minute=%s",(m,)).fetchone():continue
+            _,o,high,low,close_,volume=k
             rows=c.execute("SELECT p,q,side FROM ticks WHERE ts>=%s AND ts<%s ORDER BY ts,id",(m,m+MINUTE)).fetchall()
             profile=cluster((r["p"],r["q"],r["side"]) for r in rows)
-            # Volume agreement is necessary but not a proof of tick completeness.
-            if (not profile or profile["buy"]+profile["sell"]!=D(k["volume"]) or
-                min(profile["bins"])!=D(k["low"]) or max(profile["bins"])!=D(k["high"])):
+            if profile is None and volume==0:
+                pass  # A minute without trades is consistent and contiguous; it has no POC.
+            elif (not profile or profile["buy"]+profile["sell"]!=volume or
+                min(profile["bins"])!=low or max(profile["bins"])!=high):
+                # Volume agreement is necessary but not a proof of tick completeness.
                 self.invalidate("minute volume or price range mismatch");return
-            target=profile["delta_poc"]
-            later=c.execute("SELECT min(p) AS lo,max(p) AS hi FROM ticks WHERE ts>=%s",(m+MINUTE,)).fetchone()
-            lo=min(D(k["close"]),later["lo"]) if later["lo"] is not None else D(k["close"])
-            hi=max(D(k["close"]),later["hi"]) if later["hi"] is not None else D(k["close"])
-            state="TOUCHED" if later["lo"] is not None and lo<=target<=hi else "OPEN"
-            # An equal candle close is not an eligible naked level: next tick would touch it.
-            if target==D(k["close"]):state="TOUCHED"
-            if profile["delta_at_poc"]==0:state="UNKNOWN"
-            c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (%s,%s,%s,%s,%s,%s,%s)",(m,profile["volume_poc"],target,profile["delta_at_poc"],profile["buy"],profile["sell"],state))
-            with c.cursor() as cur:
-                cur.executemany("INSERT INTO clusters VALUES (%s,%s,%s,%s)",[(m,p,*vol) for p,vol in profile["bins"].items()])
+            else:
+                target=profile["delta_poc"]
+                later=c.execute("SELECT min(p) AS lo,max(p) AS hi FROM ticks WHERE ts>=%s",(m+MINUTE,)).fetchone()
+                lo=min(close_,later["lo"]) if later["lo"] is not None else close_
+                hi=max(close_,later["hi"]) if later["hi"] is not None else close_
+                state="TOUCHED" if later["lo"] is not None and lo<=target<=hi else "OPEN"
+                # An equal candle close is not an eligible naked level: next tick would touch it.
+                if target==close_:state="TOUCHED"
+                if profile["delta_at_poc"]==0:state="UNKNOWN"
+                c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (%s,%s,%s,%s,%s,%s,%s)",(m,profile["volume_poc"],target,profile["delta_at_poc"],profile["buy"],profile["sell"],state))
+                with c.cursor() as cur:
+                    cur.executemany("INSERT INTO clusters VALUES (%s,%s,%s,%s)",[(m,p,*vol) for p,vol in profile["bins"].items()])
             if self.good and m!=self.good[-1]+MINUTE:
                 self.invalidate("non-contiguous confirmed profiles")
                 return
             was_ready=len(self.good)==self.policy.warmup
             self.good.append(m)
             if not was_ready and len(self.good)==self.policy.warmup:
+                # Close the race between the last backfill page and the first live confirmation.
+                if self.catch_up:self.catch_up("1")
                 reconcile_profiles(c,m)
             setting(c,"status","READY" if len(self.good)==self.policy.warmup else "WARMUP")
-            refresh(c,"1")
+RETENTION={"tick_retention_hours":24,"cluster_retention_days":7,"profile_retention_days":7,"gap_retention_days":90}
+def cleanup(c,cfg,stop=None,batch=20000):
+    """Bounded-batch removal of material nothing reads any more:
+    raw trades (1m candles and profiles keep the result), per-price clusters and
+    TOUCHED/UNKNOWN profiles of old minutes, old recovery events. Never removes
+    candles, OPEN/SUSPENDED/USED profiles or anything referenced by a trade."""
+    r={k:float(cfg.get(k,v)) for k,v in RETENTION.items()}
+    t=now()
+    jobs=(("ticks","DELETE FROM ticks WHERE ctid IN (SELECT ctid FROM ticks WHERE ts<%s LIMIT %s)",
+           t-int(max(2,r["tick_retention_hours"])*HOUR)),
+          ("clusters","DELETE FROM clusters WHERE ctid IN (SELECT ctid FROM clusters k WHERE minute<%s AND NOT EXISTS (SELECT 1 FROM trades x WHERE x.source_minute=k.minute) LIMIT %s)",
+           t-int(max(1,r["cluster_retention_days"])*DAY)),
+          ("profiles","DELETE FROM profiles WHERE ctid IN (SELECT ctid FROM profiles k WHERE minute<%s AND state IN ('TOUCHED','UNKNOWN') AND NOT EXISTS (SELECT 1 FROM trades x WHERE x.source_minute=k.minute) LIMIT %s)",
+           t-int(max(1,r["profile_retention_days"])*DAY)),
+          ("gaps","DELETE FROM gaps WHERE ctid IN (SELECT ctid FROM gaps WHERE ts<%s LIMIT %s)",
+           t-int(max(7,r["gap_retention_days"])*DAY)))
+    removed={}
+    for name,sql,before in jobs:
+        n=0
+        while not (stop and stop.is_set()):
+            k=c.execute(sql,(before,batch)).rowcount
+            n+=k
+            if k<batch:break
+            time.sleep(.05)   # yield I/O to the live engine between batches
+        removed[name]=n
+    setting(c,"cleanup",json.dumps(dict(removed,at=t)))
+    return removed
+_janitor=False
+def start_janitor(cfg,stop,interval=600):
+    global _janitor
+    if _janitor:return
+    _janitor=True
+    def loop():
+        wait=60
+        while not stop.wait(wait):
+            wait=interval
+            try:
+                with db(cfg) as c:
+                    removed=cleanup(c,cfg,stop)
+                if any(removed.values()):LOG.info("cleanup removed %s",removed)
+            except Exception as e:
+                LOG.warning("cleanup failed: %s",safe(e,cfg))
+    threading.Thread(target=loop,daemon=True,name="cleanup").start()
+def safe(e,cfg):
+    """Exception text for logs without secrets from the configuration."""
+    text=(type(e).__name__+": "+str(e))[:400]
+    for key in ("telegram_token","dsn"):
+        if cfg.get(key) and len(str(cfg[key]))>=8:text=text.replace(str(cfg[key]),"***")
+    if "password" in text.lower():text=type(e).__name__
+    return text
 def run(stop):
     cfg=json.loads(CFG.read_text(encoding="utf-8-sig"))
     policy=Policy(fee=D(cfg["fee"]),slip=D(cfg["slip"]),notional=D(cfg["notional"]))
@@ -298,6 +451,7 @@ def run(stop):
                     raise RuntimeError("another engine owns database")
                 c.execute((ROOT/"schema.sql").read_text())
                 gap(c,"startup/reconnect",policy)
+                start_janitor(cfg,stop)
                 if cfg.get("telegram_token"):
                     from telegram_ui import start_once
                     start_once(cfg,stop)
@@ -308,7 +462,9 @@ def run(stop):
                 for tf in (*INTERVALS,"Y"):refresh(c,tf)
                 ws=websocket.create_connection(cfg["ws"],timeout=5)
                 ws.send(json.dumps({"op":"subscribe","args":["publicTrade.NOTUSDT","tickers.NOTUSDT",*["kline."+tf+".NOTUSDT" for tf in INTERVALS]]}))
-                engine=Engine(c,policy);last=now();last_ping=0;last_trade=now()
+                engine=Engine(c,policy,klines=lambda a,b:minute_klines(cfg,a,b),
+                              catch_up=lambda tf:backfill_tf(c,cfg,tf,stop))
+                last=now();last_ping=0;last_trade=now()
                 setting(c,"status","WARMUP")
                 delay=1
                 while not stop.is_set():
@@ -316,6 +472,7 @@ def run(stop):
                     if now()-last_ping>15000:ws.send(json.dumps({"op":"ping"}));last_ping=now()
                     try: msg=json.loads(ws.recv())
                     except websocket.WebSocketTimeoutException:msg={}
+                    if not isinstance(msg,dict):raise ValueError("unexpected stream frame")
                     if msg:last=now()
                     if msg.get("success") is False:raise RuntimeError("subscription rejected")
                     if now()-last>30000 or now()-last_trade>90000:raise RuntimeError("stale market stream")
@@ -327,8 +484,7 @@ def run(stop):
                                 if engine.requires_reconnect:break
                             last_trade=now()
                         elif topic.startswith("tickers."):
-                            data=msg["data"]
-                            if data.get("nextFundingTime"):engine.next_funding=int(data["nextFundingTime"])
+                            if isinstance(msg.get("data"),dict):engine.ticker(msg["data"])
                         elif topic.startswith("kline."):
                             for k in msg["data"]:engine.confirm(topic.split(".")[1],k)
                         engine.finalize()
@@ -336,8 +492,8 @@ def run(stop):
                         raise RuntimeError("market integrity recovery")
                 gap(c,"service stop",policy)
         except Exception as e:
-            LOG.error("engine recovery: %s",type(e).__name__)
-            # Do not log DSNs or tokens. Close open simulation in a fresh transaction.
+            LOG.error("engine recovery: %s",safe(e,cfg))
+            # Do not log DSNs or tokens. Mark an open simulation unmonitored in a fresh transaction.
             try:
                 with db(cfg) as c:
                     if c.execute("SELECT pg_try_advisory_lock(924301) AS ok").fetchone()["ok"]:gap(c,"stream/database failure",policy)

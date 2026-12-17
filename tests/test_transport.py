@@ -17,6 +17,39 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(rest({"rest":"https://api.bybit.com"},"kline",interval="1"),{"list":[]})
             self.assertEqual(get.call_count,2)
             self.assertEqual(get.call_args.kwargs["params"]["symbol"],"NOTUSDT")
+    def test_candle_validation(self):
+        from not_service import ohlcv
+        self.assertEqual(ohlcv(["60000","1","2","0.5","1.5","3"])[0],60000)
+        for bad in (["0","1","2","3","1","1"],["0","1","2","0.5","1","-1"],["0","NaN","2","0.5","1","1"],["0","1"],["x","1","2","0.5","1","1"],["0","1","2","0","1","1"]):
+            with self.assertRaises(ValueError):ohlcv(bad)
+    def test_store_window_tracks_bad_rows_as_gaps(self):
+        from not_service import store_window
+        c=MagicMock()
+        rows=[["0","1","2","0.5","1","1"],["60000","1","0.1","0.5","1","1"],["120000","bad","2","0.5","1","1"],["999999","1","2","0.5","1","1"]]
+        with patch("not_service.now",return_value=1):
+            self.assertEqual(store_window(c,"1",0,180000,rows),2)
+        inserts=[x for x in c.execute.call_args_list if x.args[0].startswith("INSERT INTO candles")]
+        self.assertEqual(len(inserts),1)
+    def test_minute_klines_paginates(self):
+        from not_service import minute_klines
+        seen=[]
+        def fake(cfg,path,**p):
+            seen.append((p["start"],p["end"]))
+            return {"list":[[str(t),"1","1","1","1","1"] for t in range(p["start"],p["end"]+1,60000)][::-1]+[["bad"]]}
+        with patch("not_service.rest",side_effect=fake):
+            rows=minute_klines({},0,1500*60000)
+        self.assertEqual(seen,[(0,1000*60000-1),(1000*60000,1500*60000)])
+        self.assertEqual([r[0] for r in rows],list(range(0,1501*60000,60000)))
+    def test_log_redaction(self):
+        from not_service import safe
+        cfg={"telegram_token":"123456:SECRETSECRET","dsn":"host=x password=hunter2hunter2"}
+        self.assertNotIn("SECRET",safe(RuntimeError("https://api.telegram.org/bot123456:SECRETSECRET/x"),cfg))
+        self.assertEqual(safe(RuntimeError("password authentication failed: hunter"),cfg),"RuntimeError")
+    def test_rest_rejects_malformed_payload(self):
+        response=MagicMock();response.json.return_value={"retCode":0,"result":None}
+        with patch("not_service.requests.get",return_value=response) as get,patch("not_service.time.sleep"):
+            with self.assertRaises(ValueError):rest({"rest":"x"},"kline")
+            self.assertEqual(get.call_count,5)
     def test_telegram_allowlist(self):
         self.assertTrue(authorized({"chat":{"id":12,"type":"private"},"from":{"id":13}},12,13))
         self.assertFalse(authorized({"chat":{"id":12,"type":"group"},"from":{"id":13}},12,13))

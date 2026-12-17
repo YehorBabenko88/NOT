@@ -25,6 +25,9 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(crossed(D(11),D(10),D(10)))
     def test_levels(self):
         self.assertEqual(untouched_extrema([(1,D(12),D(5)),(2,D(10),D(6)),(3,D(11),D(7))]),[(3,"HIGH",D(11)),(3,"LOW",D(7)),(2,"LOW",D(6)),(1,"HIGH",D(12)),(1,"LOW",D(5))])
+    def test_levels_accept_generator(self):
+        rows=[(1,D(12),D(5)),(2,D(10),D(6))]
+        self.assertEqual(untouched_extrema(r for r in rows),untouched_extrema(rows))
     def test_ma(self):
         self.assertEqual(indicators([1,2,3,4],(3,))[3],(D(3),D(3)))
     def test_bad_trade(self):
@@ -36,4 +39,32 @@ class CoreTests(unittest.TestCase):
         self.assertIsNotNone(candidate(D(100),lo-D(".00001"),p))
         self.assertIsNone(candidate(D(100),hi-D(".00001"),p))
         self.assertIsNotNone(candidate(D(100),hi+D(".00001"),p))
+    def test_settle_outage(self):
+        p=Policy()
+        t=candidate(D(100),D(102),p)          # long, stop ~97.02
+        t["funding_at"]=None
+        m=MINUTE
+        quiet=[(0,D(100),D(101),D(99),D(100)),(m,D(100),D(101.5),D(99.5),D(101))]
+        self.assertIsNone(settle_outage(t,quiet,p,0))
+        r=settle_outage(t,quiet+[(2*m,D(101),D(102.5),D(100),D(102))],p,0)
+        self.assertEqual((r["reason"],r["ts"]),("TARGET",2*m))
+        self.assertEqual(r["gain"],t["potential"])
+        # A candle spanning both levels is resolved against the position.
+        r=settle_outage(t,[(0,D(100),D(103),D(96),D(100))],p,0)
+        self.assertEqual(r["reason"],"STOP")
+        self.assertEqual(r["exit"],execution(t["stop"],1,p,False))
+        # A gap open below the stop fills at the observed open, not at the stop.
+        r=settle_outage(t,quiet+[(2*m,D(90),D(91),D(89),D(90))],p,0)
+        self.assertEqual((r["reason"],r["exit"]),("STOP",execution(D(90),1,p,False)))
+        # Funding guard exits at the open of the minute before settlement.
+        t["funding_at"]=3*m
+        r=settle_outage(t,quiet+[(2*m,D(100.5),D(101),D(100),D(100)),(3*m,D(100),D(100),D(100),D(100))],p,0)
+        self.assertEqual((r["reason"],r["ts"],r["exit"]),("FUNDING_GUARD",2*m,execution(D(100.5),1,p,False)))
+        # The close time is never before the unmonitored interval began.
+        t["funding_at"]=None
+        self.assertEqual(settle_outage(t,[(0,D(100),D(100),D(96),D(97))],p,30000)["ts"],30000)
+    def test_short_settle(self):
+        p=Policy();t=candidate(D(100),D(98),p);t["funding_at"]=None
+        self.assertEqual(settle_outage(t,[(0,D(100),D(100.5),D(97.9),D(98))],p,0)["reason"],"TARGET")
+        self.assertEqual(settle_outage(t,[(0,D(100),D(104),D(97.9),D(98))],p,0)["reason"],"STOP")
 if __name__=="__main__":unittest.main()

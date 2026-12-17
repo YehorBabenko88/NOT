@@ -1,9 +1,10 @@
 """Allowlisted private Telegram chat; no shell, order, credential or remote service commands."""
-import threading,time
+import threading,time,logging
 from datetime import datetime,timezone
 import requests
 from decimal import Decimal
 from not_service import db,setting
+LOG=logging.getLogger("not")
 _started=False
 def start_once(cfg,stop):
     global _started
@@ -83,10 +84,17 @@ def loop(cfg,stop):
                                 g=c.execute("SELECT count(*) n FROM gaps").fetchone()["n"]
                                 h=c.execute("SELECT tf,sum(missing_count) n FROM history_gaps GROUP BY tf ORDER BY tf").fetchall()
                                 q=c.execute("SELECT state,count(*) n FROM profiles GROUP BY state ORDER BY state").fetchall()
-                                response="Событий восстановления: "+str(g)+"\nИсторические пропуски: "+str(h)+"\nPOC: "+str(q)
+                                z=c.execute("SELECT relname t,pg_total_relation_size(relid) b FROM pg_stat_user_tables WHERE relname IN ('ticks','clusters','profiles','candles','trades') ORDER BY relname").fetchall()
+                                k=c.execute("SELECT value FROM settings WHERE key='cleanup'").fetchone()
+                                response=("Событий восстановления: "+str(g)+"\nИсторические пропуски: "+str(h)+"\nPOC: "+str(q)+
+                                          "\nРазмер таблиц, МБ: "+", ".join(f"{r['t']}={r['b']/1048576:.1f}" for r in z)+
+                                          "\nПоследняя очистка: "+(k["value"] if k else "ещё не выполнялась"))
                             elif cmd in ("Сделка","/trade"):
-                                r=c.execute("SELECT direction,entry,target,stop,potential FROM trades WHERE closed_ms IS NULL").fetchone()
-                                response=str(r) if r else "Нет открытой сделки"
+                                r=c.execute("SELECT direction,entry,target,stop,potential,opened_ms,funding_at,unmonitored_ms FROM trades WHERE closed_ms IS NULL").fetchone()
+                                response=(f"{'LONG' if r['direction']==1 else 'SHORT'} вход {r['entry']:.8g}\nTP {r['target']:.8g} | SL {r['stop']:.8g}\n"
+                                          f"Потенциал: {100*r['potential']:.3f}%\nОткрыта: {datetime.fromtimestamp(r['opened_ms']/1000,timezone.utc):%d.%m %H:%M:%S} UTC"
+                                          +("\nБез наблюдения с "+f"{datetime.fromtimestamp(r['unmonitored_ms']/1000,timezone.utc):%d.%m %H:%M:%S} UTC (будет сверена по 1m свечам)" if r["unmonitored_ms"] else "")
+                                          ) if r else "Нет открытой сделки"
                             elif cmd in ("Уровни","/levels"):
                                 r=c.execute("SELECT tf,count(*) n FROM levels GROUP BY tf ORDER BY tf").fetchall()
                                 p=c.execute("SELECT count(*) n FROM profiles WHERE state='OPEN'").fetchone()["n"]
@@ -100,5 +108,7 @@ def loop(cfg,stop):
                 else:
                     with db(cfg) as c:setting(c,"tg_offset",n)
                 offset=n
-        except Exception:
+        except Exception as e:
+            # Never log the exception text: request URLs contain the bot token.
+            LOG.warning("telegram loop: %s",type(e).__name__)
             stop.wait(5)
