@@ -1,0 +1,211 @@
+{
+ "_note": "SYNTHETIC fixture shaped like Bybit V5 public frames; not recorded exchange data. recv = local receive ms.",
+ "base": 6000000,
+ "connect": 5970000,
+ "end": 6240000,
+ "frames": [
+  {
+   "recv": 5980000,
+   "topic": "publicTrade.NOTUSDT",
+   "data": [
+    {
+     "i": "p0",
+     "T": 5975000,
+     "p": "1",
+     "v": "1",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false
+    }
+   ]
+  },
+  {
+   "recv": 6002100,
+   "topic": "publicTrade.NOTUSDT",
+   "data": [
+    {
+     "i": "t1",
+     "T": 6001000,
+     "p": "1",
+     "v": "2",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false,
+     "seq": 10
+    },
+    {
+     "i": "t2",
+     "T": 6002000,
+     "p": "2",
+     "v": "3",
+     "S": "Sell",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false,
+     "seq": 11
+    },
+    {
+     "i": "t1",
+     "T": 6001000,
+     "p": "1",
+     "v": "2",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false,
+     "seq": 10
+    },
+    {
+     "i": "bad",
+     "T": 6002050,
+     "p": "abc",
+     "v": "1",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false
+    }
+   ]
+  },
+  {
+   "recv": 6060500,
+   "topic": "kline.1.NOTUSDT",
+   "data": [
+    {
+     "start": 6000000,
+     "open": "1",
+     "high": "2",
+     "low": "1",
+     "close": "2",
+     "volume": "5",
+     "confirm": true
+    }
+   ]
+  },
+  {
+   "recv": 6062100,
+   "topic": "publicTrade.NOTUSDT",
+   "data": [
+    {
+     "i": "t3",
+     "T": 6061000,
+     "p": "1",
+     "v": "2",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false,
+     "seq": 9
+    },
+    {
+     "i": "t4",
+     "T": 6062000,
+     "p": "3",
+     "v": "7",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": true,
+     "RPI": false,
+     "seq": 12
+    }
+   ]
+  },
+  {
+   "recv": 6065600,
+   "topic": "kline.1.NOTUSDT",
+   "data": [
+    {
+     "start": 6060000,
+     "open": "1",
+     "high": "3",
+     "low": "1",
+     "close": "3",
+     "volume": "9",
+     "confirm": false
+    }
+   ]
+  },
+  {
+   "recv": 6066000,
+   "topic": "publicTrade.NOTUSDT",
+   "data": [
+    {
+     "i": "t9",
+     "T": 6003000,
+     "p": "1",
+     "v": "1",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false
+    }
+   ]
+  },
+  {
+   "recv": 6120500,
+   "topic": "kline.1.NOTUSDT",
+   "data": [
+    {
+     "start": 6060000,
+     "open": "1",
+     "high": "1",
+     "low": "1",
+     "close": "1",
+     "volume": "2",
+     "confirm": true
+    }
+   ]
+  },
+  {
+   "recv": 6121100,
+   "topic": "publicTrade.NOTUSDT",
+   "data": [
+    {
+     "i": "t5",
+     "T": 6121000,
+     "p": "1",
+     "v": "1",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false,
+     "seq": 13
+    }
+   ]
+  },
+  {
+   "recv": 6180500,
+   "topic": "kline.1.NOTUSDT",
+   "data": [
+    {
+     "start": 6120000,
+     "open": "1",
+     "high": "1",
+     "low": "1",
+     "close": "1",
+     "volume": "2",
+     "confirm": true
+    }
+   ]
+  },
+  {
+   "recv": 6184500,
+   "topic": "publicTrade.NOTUSDT",
+   "data": [
+    {
+     "i": "t6",
+     "T": 6179000,
+     "p": "1",
+     "v": "1",
+     "S": "Buy",
+     "s": "NOTUSDT",
+     "BT": false,
+     "RPI": false,
+     "seq": 14
+    }
+   ]
+  }
+ ]
+}
