@@ -33,9 +33,9 @@ def load(c, start, end):
 def survival_report(rows, t_end):
     def duration(r):
         born = r["minute"] + MINUTE
-        if r["first_touch_ms"] is not None:
+        if r["first_touch_ms"] is not None and r["first_touch_ms"]<=t_end:
             return max(0, r["first_touch_ms"] - born), True
-        stop = r["censored_ms"] or r["last_observed_ms"] or t_end
+        stop = min(t_end,r["censored_ms"] or r["last_observed_ms"] or born)
         return max(0, stop - born), False
     out = {"all": kaplan_meier(*zip(*map(duration, rows)), HORIZONS) if rows else None, "by_distance": {}, "by_delta_side": {}}
     for lo, hi in DISTANCE_BUCKETS:

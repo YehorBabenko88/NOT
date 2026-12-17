@@ -495,7 +495,7 @@ def cleanup(c,cfg,stop=None,batch=20000):
     candles, OPEN/SUSPENDED/USED profiles or anything referenced by a trade."""
     r={k:float(cfg.get(k,v)) for k,v in RETENTION.items()}
     t=now()
-    jobs=(("ticks","DELETE FROM ticks WHERE ctid IN (SELECT ctid FROM ticks WHERE ts<%s LIMIT %s)",
+    jobs=(("ticks","DELETE FROM ticks WHERE (id,ts) IN (SELECT id,ts FROM ticks WHERE ts<%s LIMIT %s)",
            t-int(max(2,r["tick_retention_hours"])*HOUR)),
           ("clusters","DELETE FROM clusters WHERE ctid IN (SELECT ctid FROM clusters k WHERE minute<%s AND NOT EXISTS (SELECT 1 FROM trades x WHERE x.source_minute=k.minute) LIMIT %s)",
            t-int(max(1,r["cluster_retention_days"])*DAY)),
@@ -510,6 +510,16 @@ def cleanup(c,cfg,stop=None,batch=20000):
     c.execute("UPDATE poc_research SET censored_ms=greatest(minute+60000,coalesce(last_observed_ms,minute+60000)),censor_reason='HORIZON' WHERE first_touch_ms IS NULL AND censored_ms IS NULL AND minute<%s",(t-7*DAY,))
     for name,sql,before in jobs:
         n=0
+        if name=="ticks":
+            from storage_health import is_partitioned,ensure_partitions,drop_partitions_before
+            if is_partitioned(c):
+                # Prepare ahead, drop only fully expired days and keep dedup metadata
+                # transactionally aligned with surviving rows, including DEFAULT.
+                with c.transaction():
+                    ensure_partitions(c,t,days_ahead=7)
+                    dropped=drop_partitions_before(c,before)
+                setting(c,"partition_cleanup",json.dumps({"at":t,"dropped":dropped}))
+                continue
         while not (stop and stop.is_set()):
             k=c.execute(sql,(before,batch)).rowcount
             n+=k

@@ -50,7 +50,7 @@ def stats(c,since=0):
 def loop(cfg,stop):
     base="https://api.telegram.org/bot"+cfg["telegram_token"]+"/"
     chat=int(cfg["telegram_chat_id"]); user=int(cfg["telegram_user_id"])
-    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Исследование POC"},{"text":"Достоверность"},{"text":"Сервис"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
+    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Исследование POC"},{"text":"Достоверность"},{"text":"Сервис"}],[{"text":"Эксперименты"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
     def call(method,**data):
         r=requests.post(base+method,json=data,timeout=(5,35));r.raise_for_status()
         j=r.json()
@@ -68,6 +68,16 @@ def loop(cfg,stop):
                 m=u.get("message",{})
                 if authorized(m,chat,user):
                     cmd=m.get("text","")
+                    if cmd in ("Эксперименты","/experiments"):
+                        # Dedicated read-only connection; never nest report transactions
+                        # inside the command's write transaction.
+                        from research_report import telegram_summary
+                        with db(cfg) as report_conn:
+                            response=telegram_summary(report_conn,days=7)
+                        with db(cfg) as c:setting(c,"tg_offset",n)
+                        call("sendMessage",chat_id=chat,text=response,reply_markup=buttons)
+                        offset=n
+                        continue
                     with db(cfg) as c:
                         with c.transaction():
                             if cmd in ("Пауза","/pause"):

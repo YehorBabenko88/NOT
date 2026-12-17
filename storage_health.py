@@ -17,11 +17,9 @@ The service's `INSERT ... ON CONFLICT DO NOTHING RETURNING id` therefore keeps i
 a duplicate returns no row. Retention becomes DROP of whole day partitions plus a range delete
 on tick_ids (both index-only work), instead of batched DELETE + VACUUM.
 
-BLOCKER for applying it: not_service.cleanup deletes with
-`DELETE FROM ticks WHERE ctid IN (SELECT ctid FROM ticks WHERE ts<... LIMIT n)`.
-On a partitioned table ctid is unique only within one partition, so that statement can delete
-recent rows in other partitions that happen to share a ctid. `migrate` refuses to run unless
-the operator confirms cleanup was changed to `drop_partitions_before` (tests demonstrate the hazard).
+The previous ctid-only deletion was unsafe across partitions. The service now detects
+partitioned ticks and calls drop_partitions_before; migration remains an explicit
+stopped-service operation after a verified backup and deployment of compatible code.
 """
 import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time
 from datetime import datetime, timezone, timedelta
@@ -79,7 +77,9 @@ def drop_partitions_before(c, cutoff_ms, table="ticks"):
         if day + DAY <= cutoff:
             c.execute(f"DROP TABLE {name}")
             dropped.append(name)
-    c.execute("DELETE FROM tick_ids WHERE ts < %s", (cutoff,))
+    # DEFAULT and partially expired partitions may still contain rows. Retain
+    # their global dedup ids; remove metadata only for actually removed rows.
+    c.execute("DELETE FROM tick_ids i WHERE i.ts < %s AND NOT EXISTS (SELECT 1 FROM ticks t WHERE t.id=i.id AND t.ts=i.ts)", (cutoff,))
     return dropped
 
 DEDUP_FUNCTION = """
@@ -100,11 +100,14 @@ def migrate(c, batch_days=1, confirm_cleanup=False, log=print):
     """Forward migration. Idempotent stages, final swap in one transaction.
     Keeps the original table as ticks_legacy for rollback."""
     if not confirm_cleanup:
-        raise RuntimeError("refusing: not_service.cleanup still uses ctid deletes (see module docstring)")
+        raise RuntimeError("refusing: operator must verify partition-aware service installed and tested backup exists")
     if is_partitioned(c):
         log("ticks already partitioned"); return False
     _lock(c)
     try:
+        prior=c.execute("SELECT to_regclass('ticks_partitioned_rolled_back') IS NOT NULL AS e").fetchone()
+        if prior["e"] if isinstance(prior,dict) else prior[0]:
+            raise RuntimeError("prior rollback artifacts exist; archive/clean them explicitly before remigration")
         c.execute("CREATE TABLE IF NOT EXISTS tick_ids(id text PRIMARY KEY, ts bigint NOT NULL)")
         c.execute("CREATE INDEX IF NOT EXISTS tick_ids_ts ON tick_ids(ts)")
         c.execute(f"""CREATE TABLE IF NOT EXISTS ticks_new (LIKE ticks INCLUDING DEFAULTS INCLUDING CONSTRAINTS EXCLUDING INDEXES)

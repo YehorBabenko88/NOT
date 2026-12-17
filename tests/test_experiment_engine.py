@@ -141,6 +141,11 @@ class StatsTests(unittest.TestCase):
         self.assertAlmostEqual(wf["oos_selected_expectancy"], -0.02)
         with self.assertRaises(ValueError): walk_forward(trades, 5, 5)
 
+    def test_walk_forward_excludes_unresolved_training_trade(self):
+        def t(n,o,c,g):return dict(portfolio=n,opened=o,closed=c,gain=D(g),censored=False)
+        rows=[t("A",1,15,".5"),t("A",2,3,"-.01"),t("B",1,2,".01"),t("B",12,13,".02")]
+        r=walk_forward(rows,0,20,folds=2,min_trades=1)
+        self.assertEqual(r["folds"][1]["selected"],"B")
     def test_costs_monotone(self):
         bars = flat(5) + [bar(5, 100, "102.5", "99.9", 102)] + flat(3, 6, 102)
         pocs = [Poc(at(0), D(102), D(5))]

@@ -187,7 +187,11 @@ def simulate(bars, pocs, specs=PORTFOLIOS, costs=Costs(), horizon_ms=7 * DAY):
         # 3. POC lifecycle: add last minute's POCs, then remove everything this bar touched or expired.
         for p in by_minute.get(bar.minute - MINUTE, ()):
             key = (p.target, p.minute); insort(active, key); info[key] = p; arrival.append(key); life["added"] += 1
-        i, j = bisect_left(active, (bar.l, -1)), bisect_right(active, (bar.h, 1 << 62))
+        # A gap from prior close to this open crosses levels even when neither
+        # individual bar's traded range contains them.
+        cross_low=min(bar.l,prev.c) if prev is not None and bar.minute==prev.minute+MINUTE else bar.l
+        cross_high=max(bar.h,prev.c) if prev is not None and bar.minute==prev.minute+MINUTE else bar.h
+        i, j = bisect_left(active, (cross_low, -1)), bisect_right(active, (cross_high, 1 << 62))
         life["touched"] += j - i
         for key in active[i:j]: del info[key]
         del active[i:j]
@@ -302,7 +306,11 @@ def walk_forward(trades, start, end, folds=5, min_trades=5, names=None):
         row = {"fold": i, "from": int(start + i * width), "to": int(start + (i + 1) * width),
                "expectancy": {n: mean(table[n][i]) for n in names}, "trades": {n: len(table[n][i]) for n in names}}
         if i:
-            past = {n: [g for f in table[n][:i] for g in f] for n in names}
+            cutoff=start+i*width
+            # A position opened in training but closed in validation has no known
+            # outcome at selection time. Exclude it from training.
+            past={n:[t["gain"] for t in trades if not t["censored"] and t["portfolio"]==n
+                      and start<=t["opened"]<cutoff and t.get("closed",t["opened"])<cutoff] for n in names}
             ok = {n: mean(v) for n, v in past.items() if len(v) >= min_trades}
             if ok:
                 pick = max(sorted(ok), key=lambda n: ok[n])

@@ -58,6 +58,15 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.count("SELECT count(*) AS n FROM tick_ids"), 50)
         self.assertTrue(sh.ensure_partitions(self.c, self.now + 8 * DAY, days_ahead=9))
 
+    def test_service_cleanup_partition_safe(self):
+        from unittest.mock import patch
+        from not_service import cleanup
+        sh.migrate(self.c,confirm_cleanup=True,log=lambda *a:None)
+        with patch("not_service.now",return_value=self.now):
+            cleanup(self.c,{},batch=10)
+        self.assertEqual(self.count(),50)
+        self.assertEqual(self.count("SELECT count(*) AS n FROM tick_ids"),50)
+        self.assertIsNone(self.c.execute(INSERT,("t2-1",self.now)).fetchone())
     def test_rollback_keeps_new_rows(self):
         sh.migrate(self.c, confirm_cleanup=True, log=lambda *a: None)
         self.c.execute(INSERT, ("after", self.now))
