@@ -9,6 +9,8 @@ def start_once(cfg,stop):
     if _started:return
     _started=True
     threading.Thread(target=loop,args=(cfg,stop),daemon=True,name="telegram").start()
+def authorized(message,chat,user):
+    return (message.get("chat",{}).get("id")==chat and message.get("chat",{}).get("type")=="private" and message.get("from",{}).get("id")==user)
 def loop(cfg,stop):
     base="https://api.telegram.org/bot"+cfg["telegram_token"]+"/"
     chat=int(cfg["telegram_chat_id"]); user=int(cfg["telegram_user_id"])
@@ -28,7 +30,7 @@ def loop(cfg,stop):
             for u in call("getUpdates",offset=offset,timeout=20,allowed_updates=["message"]):
                 n=u["update_id"]+1
                 m=u.get("message",{})
-                if m.get("chat",{}).get("id")==chat and m["chat"].get("type")=="private" and m.get("from",{}).get("id")==user:
+                if authorized(m,chat,user):
                     cmd=m.get("text","")
                     with db(cfg) as c:
                         with c.transaction():

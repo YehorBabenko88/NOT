@@ -9,7 +9,7 @@ import websocket
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from not_core import Policy, cluster, candidate, exit_trade, indicators, untouched_extrema, MINUTE
+from not_core import Policy, cluster, candidate, exit_trade, indicators, untouched_extrema, target_bounds, MINUTE
 
 ROOT=Path(__file__).resolve().parent
 CFG=Path(os.environ.get("NOT_CONFIG",str(ROOT/"config.json")))
@@ -69,6 +69,8 @@ def backfill(c,cfg,stop):
             pos=upper
             time.sleep(.12)
         if stop.is_set(): return
+    annual(c)
+def annual(c):
     # Annual candles derived from confirmed monthly candles, current year excluded.
     with c.transaction():
         c.execute("""INSERT INTO candles
@@ -88,7 +90,20 @@ def refresh(c,tf):
         for k,v in data.items():
             prior=old["data"].get("ma",{}).get(k)
             if prior and (D(prior[0])-D(prior[1]))*(D(v[0])-D(v[1]))<0:crosses.append(k)
-    c.execute("INSERT INTO analytics VALUES (%s,%s,%s) ON CONFLICT(tf) DO UPDATE SET start_ms=excluded.start_ms,data=excluded.data",(tf,rows[-1]["start_ms"],Jsonb({"ma":data,"sma_ema_cross":crosses})))
+    pairs=[];price_cross=[]
+    if old:
+        prev=old["data"].get("ma",{})
+        for a,b in (("9","20"),("20","50"),("50","100"),("50","200"),("100","200")):
+            if all(n in data and n in prev for n in (a,b)):
+                for j,kind in enumerate(("SMA","EMA")):
+                    before=D(prev[a][j])-D(prev[b][j]);after=D(data[a][j])-D(data[b][j])
+                    if before*after<0 or (before!=0 and after==0):pairs.append([kind,a,b,"UP" if after>before else "DOWN"])
+        if "close" in old["data"]:
+            for n in sorted(data.keys() & prev.keys()):
+                for j,kind in enumerate(("SMA","EMA")):
+                    before=D(old["data"]["close"])-D(prev[n][j]);after=rows[-1]["c"]-D(data[n][j])
+                    if before*after<0 or (before!=0 and after==0):price_cross.append([kind,n,"UP" if after>before else "DOWN"])
+    c.execute("INSERT INTO analytics VALUES (%s,%s,%s) ON CONFLICT(tf) DO UPDATE SET start_ms=excluded.start_ms,data=excluded.data",(tf,rows[-1]["start_ms"],Jsonb({"ma":data,"sma_ema_cross":crosses,"period_cross":pairs,"price_cross":price_cross,"close":str(rows[-1]["c"])})))
     if tf in ("60","D","W","M","Y"):
         c.execute("DELETE FROM levels WHERE tf=%s",(tf,))
         levels=untouched_extrema((r["start_ms"],r["h"],r["l"]) for r in rows)
@@ -150,7 +165,10 @@ class Engine:
         m=boundary("1",ts)
         if ts<self.watermark:
             c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s",(m,))
+            older=m<boundary("1",self.watermark)
             self.invalidate("late tick after observed market decision")
+            if older:
+                c.execute("UPDATE profiles SET state='UNKNOWN' WHERE state='SUSPENDED'")
             return
         if self.good and ts>=self.good[-1]+3*MINUTE:
             self.invalidate("missing minute confirmation")
@@ -174,7 +192,10 @@ class Engine:
         if len(self.good)<self.policy.warmup or now()-ts>5000:return
         if not self.next_funding or self.next_funding-ts<120000:return
         if c.execute("SELECT value FROM settings WHERE key='paused'").fetchone()["value"]=="true":return
-        for level in c.execute("SELECT minute,delta_poc FROM profiles WHERE state='OPEN' AND minute+60000<=%s ORDER BY abs(delta_poc-%s),minute DESC",(ts,p)):
+        short_bound,long_bound=target_bounds(p,self.policy)
+        short=c.execute("SELECT minute,delta_poc FROM profiles WHERE state='OPEN' AND minute+60000<=%s AND delta_poc<=%s ORDER BY delta_poc DESC,minute DESC LIMIT 1",(ts,short_bound)).fetchone()
+        long=c.execute("SELECT minute,delta_poc FROM profiles WHERE state='OPEN' AND minute+60000<=%s AND delta_poc>=%s ORDER BY delta_poc ASC,minute DESC LIMIT 1",(ts,long_bound)).fetchone()
+        for level in sorted((x for x in (short,long) if x),key=lambda x:(abs(x["delta_poc"]-p),-x["minute"])):
             signal=candidate(p,level["delta_poc"],self.policy)
             if not signal:continue
             context={r["tf"]:r["data"] for r in c.execute("SELECT tf,data FROM analytics")}
@@ -193,6 +214,9 @@ class Engine:
             self.pending[m]=(k,now()+3000)
         else:
             refresh(self.c,tf)
+            if tf=="M":
+                annual(self.c)
+                refresh(self.c,"Y")
     def finalize(self):
         c=self.c
         for m,(k,due) in sorted(list(self.pending.items())):
@@ -212,10 +236,13 @@ class Engine:
             state="TOUCHED" if later["lo"] is not None and lo<=target<=hi else "OPEN"
             # An equal candle close is not an eligible naked level: next tick would touch it.
             if target==D(k["close"]):state="TOUCHED"
+            if profile["delta_at_poc"]==0:state="UNKNOWN"
             c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (%s,%s,%s,%s,%s,%s,%s)",(m,profile["volume_poc"],target,profile["delta_at_poc"],profile["buy"],profile["sell"],state))
             with c.cursor() as cur:
                 cur.executemany("INSERT INTO clusters VALUES (%s,%s,%s,%s)",[(m,p,*vol) for p,vol in profile["bins"].items()])
-            if self.good and m!=self.good[-1]+MINUTE:self.good.clear()
+            if self.good and m!=self.good[-1]+MINUTE:
+                self.invalidate("non-contiguous confirmed profiles")
+                return
             was_ready=len(self.good)==self.policy.warmup
             self.good.append(m)
             if not was_ready and len(self.good)==self.policy.warmup:

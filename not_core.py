@@ -104,3 +104,10 @@ def untouched_extrema(candles):
         hi = h if hi is None else max(hi,h)
         lo = l if lo is None else min(lo,l)
     return out
+
+def target_bounds(price, policy=Policy()):
+    """Indexable raw-price bounds; candidate() remains the final exact gate."""
+    f,s,m=policy.fee,policy.slip,policy.minimum
+    short=price*(1-s)*(1-m-f)/((1+f)*(1+s))
+    long=price*(1+s)*(1+m+f)/((1-f)*(1-s))
+    return short,long

@@ -29,4 +29,11 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(indicators([1,2,3,4],(3,))[3],(D(3),D(3)))
     def test_bad_trade(self):
         with self.assertRaises(ValueError):cluster([("1","1","X")])
+    def test_bounds(self):
+        p=Policy()
+        lo,hi=target_bounds(D(100),p)
+        self.assertIsNone(candidate(D(100),lo+D(".00001"),p))
+        self.assertIsNotNone(candidate(D(100),lo-D(".00001"),p))
+        self.assertIsNone(candidate(D(100),hi-D(".00001"),p))
+        self.assertIsNotNone(candidate(D(100),hi+D(".00001"),p))
 if __name__=="__main__":unittest.main()
