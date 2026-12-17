@@ -1,0 +1,31 @@
+name: Public Bybit live probe (diagnostic)
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Full UTC minutes to observe (1-60)'
+        default: '3'
+        required: true
+  push:
+    paths:
+      - diagnostics/probe.py
+      - .github/workflows/live-probe.yml
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests websocket-client
+      - name: Observe read-only market stream
+        env:
+          PROBE_MINUTES: ${{ inputs.minutes || '3' }}
+        run: python diagnostics/probe.py --minutes "$PROBE_MINUTES"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-probe
+          path: live-probe.json
