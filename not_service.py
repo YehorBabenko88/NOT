@@ -215,13 +215,14 @@ class Engine:
             # Funding settlement is not assumed free: exit before the boundary.
             if not trade["funding_at"] or ts>=trade["funding_at"]:
                 close(c,trade,p,ts,self.policy,True)
+            elif close(c,trade,p,ts,self.policy):
+                return
             elif ts>=trade["funding_at"]-60000:
                 pol=Policy(fee=trade["fee"],slip=trade["slip"])
                 from not_core import execution,net_return
                 x=execution(p,trade["direction"],pol,False)
                 g=net_return(trade["entry"],x,trade["direction"],pol.fee)
                 c.execute("UPDATE trades SET closed_ms=%s,exit=%s,gain=%s,reason='FUNDING_GUARD' WHERE id=%s",(ts,x,g,trade["id"]))
-            else:close(c,trade,p,ts,self.policy)
             return
         if len(self.good)<self.policy.warmup or now()-ts>5000:return
         if not self.next_funding or self.next_funding-ts<120000:return
@@ -261,8 +262,9 @@ class Engine:
             rows=c.execute("SELECT p,q,side FROM ticks WHERE ts>=%s AND ts<%s ORDER BY ts,id",(m,m+MINUTE)).fetchall()
             profile=cluster((r["p"],r["q"],r["side"]) for r in rows)
             # Volume agreement is necessary but not a proof of tick completeness.
-            if not profile or profile["buy"]+profile["sell"]!=D(k["volume"]):
-                self.invalidate("minute volume mismatch");return
+            if (not profile or profile["buy"]+profile["sell"]!=D(k["volume"]) or
+                min(profile["bins"])!=D(k["low"]) or max(profile["bins"])!=D(k["high"])):
+                self.invalidate("minute volume or price range mismatch");return
             target=profile["delta_poc"]
             later=c.execute("SELECT min(p) AS lo,max(p) AS hi FROM ticks WHERE ts>=%s",(m+MINUTE,)).fetchone()
             lo=min(D(k["close"]),later["lo"]) if later["lo"] is not None else D(k["close"])
@@ -292,9 +294,9 @@ def run(stop):
         ws=None
         try:
             with db(cfg) as c:
-                c.execute((ROOT/"schema.sql").read_text())
                 if not c.execute("SELECT pg_try_advisory_lock(924301) AS ok").fetchone()["ok"]:
                     raise RuntimeError("another engine owns database")
+                c.execute((ROOT/"schema.sql").read_text())
                 gap(c,"startup/reconnect",policy)
                 if cfg.get("telegram_token"):
                     from telegram_ui import start_once

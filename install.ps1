@@ -7,7 +7,9 @@ param(
  [string]$Python="python",
  [string]$TelegramChatId="",
  [string]$TelegramUserId="",
- [switch]$ReuseExisting
+ [switch]$ReuseExisting,
+ [Security.SecureString]$PgAdminPassword,
+ [switch]$NoStart
 )
 $ErrorActionPreference="Stop"
 $root=Join-Path $env:ProgramFiles "NOTPaper"
@@ -31,7 +33,8 @@ if(!$ReuseExisting){
 $bytes=New-Object byte[] 32
 $rng=[Security.Cryptography.RandomNumberGenerator]::Create();$rng.GetBytes($bytes);$rng.Dispose()
 $pw=([BitConverter]::ToString($bytes)).Replace("-","").ToLowerInvariant()
-$adminSecret=Read-Host "PostgreSQL admin password" -AsSecureString
+$adminSecret=$PgAdminPassword
+if(!$adminSecret){$adminSecret=Read-Host "PostgreSQL admin password" -AsSecureString}
 $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($adminSecret)
 try{
  $env:PGPASSWORD=[Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
@@ -60,5 +63,5 @@ New-Service -Name NOTPaper -BinaryPathName ('"'+$root+'\NOTHost.exe"') -DisplayN
 & sc.exe failureflag NOTPaper 1; Check
 # Explicitly grant ordinary authenticated users query rights only, not STOP/CHANGE_CONFIG.
 & sc.exe sdset NOTPaper 'D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;AU)'; Check
-& sc.exe start NOTPaper; Check
+if(!$NoStart){& sc.exe start NOTPaper; Check}
 Write-Host "Installed NOTPaper. No real orders; data is retained on uninstall."

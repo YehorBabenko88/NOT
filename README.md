@@ -14,4 +14,4 @@ MA periods 9,20,50,100,200 SMA/EMA; EMA seeded using last <=2000 closed candles,
 
 ## Qualification
 python -m unittest discover -s tests -v
-Set NOT_TEST_DSN to an empty disposable PostgreSQL database for integration tests (creates and drops schema not_test). CI compiles service host and parses install scripts on Windows. Actual Windows SCM lifecycle, crash/power loss, live Bybit/Telegram and historical data completeness require a real integration environment. Do not claim production ready before these tests.
+Set NOT_TEST_DSN to an empty disposable PostgreSQL database for integration tests (creates and drops schema not_test). CI compiles service host and parses install scripts on Windows. A separate disposable Windows runner exercises installation with PostgreSQL, actual SCM start/stop, host crash recovery, service ACL, uninstall and reinstall against intentionally unreachable local market endpoints. Physical power loss, actual Windows workstation deployment, live Bybit/Telegram, funding and historical data completeness still require qualification. Do not claim production ready before these tests.
