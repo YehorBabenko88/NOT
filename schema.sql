@@ -29,3 +29,5 @@ ALTER TABLE profiles DROP CONSTRAINT IF EXISTS profiles_state_check;
 ALTER TABLE profiles ADD CONSTRAINT profiles_state_check CHECK(state IN ('OPEN','TOUCHED','UNKNOWN','USED','SUSPENDED'));
 ALTER TABLE trades ADD COLUMN IF NOT EXISTS funding_at bigint;
 ALTER TABLE trades ADD COLUMN IF NOT EXISTS context jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE TABLE IF NOT EXISTS history_gaps(tf text NOT NULL,start_ms bigint NOT NULL,end_ms bigint NOT NULL,missing_count integer NOT NULL,checked_ms bigint NOT NULL,PRIMARY KEY(tf,start_ms,end_ms));

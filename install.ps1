@@ -54,7 +54,8 @@ if($TelegramChatId -and $TelegramUserId){
  telegram_token=$token;telegram_chat_id=$TelegramChatId;telegram_user_id=$TelegramUserId
 } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $data "config.json")
 }
-& sc.exe create NOTPaper binPath= ('"'+$root+'\NOTHost.exe"') start= delayed-auto obj= 'NT AUTHORITY\LocalService' DisplayName= 'NOTUSDT Paper Trading'; Check
+New-Service -Name NOTPaper -BinaryPathName ('"'+$root+'\NOTHost.exe"') -DisplayName 'NOTUSDT Paper Trading' -StartupType Manual | Out-Null
+& sc.exe config NOTPaper start= delayed-auto obj= 'NT AUTHORITY\LocalService'; Check
 & sc.exe failure NOTPaper reset= 86400 actions= restart/5000/restart/15000/restart/60000; Check
 & sc.exe failureflag NOTPaper 1; Check
 # Explicitly grant ordinary authenticated users query rights only, not STOP/CHANGE_CONFIG.

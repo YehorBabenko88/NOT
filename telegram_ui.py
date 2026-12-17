@@ -55,8 +55,9 @@ def loop(cfg,stop):
                                 p=c.execute("SELECT count(*) n FROM profiles WHERE state='OPEN'").fetchone()["n"]
                                 response="Naked Delta POC: "+str(p)+"\nУровни: "+str(r)
                             else:
-                                r=c.execute("SELECT key,value FROM settings WHERE key IN ('paused','status')").fetchall()
-                                response="NOT paper-only\n"+str(r)
+                                r=c.execute("SELECT key,value FROM settings WHERE key IN ('paused','status','history_progress')").fetchall()
+                                h=c.execute("SELECT coalesce(sum(missing_count),0) AS n FROM history_gaps").fetchone()["n"]
+                                response="NOT paper-only\n"+str(r)+"\nНеподтвержденные исторические свечи: "+str(h)
                             setting(c,"tg_offset",n)
                     call("sendMessage",chat_id=chat,text=response,reply_markup=buttons)
                 else:

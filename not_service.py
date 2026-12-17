@@ -18,6 +18,14 @@ INTERVALS=("1","3","5","15","30","60","120","240","360","720","D","W","M")
 PERIODS=(9,20,50,100,200)
 
 def now(): return time.time_ns()//1000000
+_last_beat=0
+def heartbeat():
+    global _last_beat
+    flag=os.environ.get("NOT_STOP")
+    t=time.monotonic()
+    if flag and t-_last_beat>=1:
+        Path(flag).with_name("heartbeat").touch()
+        _last_beat=t
 def boundary(tf,t):
     dt=datetime.fromtimestamp(t/1000,timezone.utc)
     if tf=="M": dt=dt.replace(day=1,hour=0,minute=0,second=0,microsecond=0)
@@ -43,16 +51,31 @@ def rest(cfg,path,**params):
         except (requests.RequestException,RuntimeError,ValueError):
             if attempt==4: raise
             time.sleep(2**attempt)
-def db(cfg): return psycopg.connect(cfg["dsn"],row_factory=dict_row,autocommit=True)
+def db(cfg): return psycopg.connect(cfg["dsn"],row_factory=dict_row,autocommit=True,options="-c statement_timeout=60000 -c lock_timeout=15000",keepalives_idle=30,keepalives_interval=10,keepalives_count=3)
 def setting(c,k,v):
     c.execute("INSERT INTO settings VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,str(v)))
 def candle(c,tf,row):
     c.execute("INSERT INTO candles VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",(tf,int(row[0]),*[D(x) for x in row[1:6]]))
+def store_window(c,tf,pos,upper,rows):
+    expected=set()
+    t=pos
+    while t<upper:
+        expected.add(t);t=next_boundary(tf,t)
+    actual={int(row[0]):row for row in rows if pos<=int(row[0])<upper}
+    for row in actual.values():candle(c,tf,row)
+    missing=len(expected-actual.keys())
+    if missing:
+        c.execute("INSERT INTO history_gaps VALUES (%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms,end_ms) DO UPDATE SET missing_count=excluded.missing_count,checked_ms=excluded.checked_ms",(tf,pos,upper,missing,now()))
+    else:
+        c.execute("DELETE FROM history_gaps WHERE tf=%s AND start_ms=%s AND end_ms=%s",(tf,pos,upper))
+    return missing
 def backfill(c,cfg,stop):
     info=rest(cfg,"instruments-info")["list"][0]
     if info["status"]!="Trading": raise RuntimeError("NOTUSDT not trading")
     launch=int(info["launchTime"])
     for tf in INTERVALS:
+        heartbeat()
+        setting(c,"history_progress",tf)
         end=boundary(tf,now())
         saved=c.execute("SELECT next_ms FROM history_cursor WHERE tf=%s",(tf,)).fetchone()
         pos=saved["next_ms"] if saved else boundary(tf,launch)
@@ -63,12 +86,20 @@ def backfill(c,cfg,stop):
             if upper<=pos: upper=min(end,next_boundary(tf,pos))
             rows=rest(cfg,"kline",interval=tf,start=pos,end=upper-1,limit=1000)["list"]
             with c.transaction():
-                for row in rows:
-                    if pos<=int(row[0])<upper: candle(c,tf,row)
-                c.execute("INSERT INTO history_cursor VALUES (%s,%s) ON CONFLICT(tf) DO UPDATE SET next_ms=excluded.next_ms",(tf,upper))
+                store_window(c,tf,pos,upper,rows)
+                c.execute("INSERT INTO history_cursor VALUES (%s,%s) ON CONFLICT(tf) DO UPDATE SET next_ms=greatest(history_cursor.next_ms,excluded.next_ms)",(tf,upper))
             pos=upper
+            heartbeat()
             time.sleep(.12)
         if stop.is_set(): return
+    # Revisit oldest unverified windows, bounded work per reconnect.
+    for r in c.execute("SELECT tf,start_ms,end_ms FROM history_gaps ORDER BY checked_ms LIMIT 25").fetchall():
+        if stop.is_set():return
+        rows=rest(cfg,"kline",interval=r["tf"],start=r["start_ms"],end=r["end_ms"]-1,limit=1000)["list"]
+        with c.transaction():store_window(c,r["tf"],r["start_ms"],r["end_ms"],rows)
+        heartbeat()
+        time.sleep(.12)
+    setting(c,"history_progress","complete; gaps tracked separately")
     annual(c)
 def annual(c):
     # Annual candles derived from confirmed monthly candles, current year excluded.
@@ -152,17 +183,20 @@ class Engine:
     def __init__(self,c,policy):
         self.c=c;self.policy=policy;self.first=boundary("1",now())+MINUTE
         self.last=None;self.good=deque(maxlen=policy.warmup);self.pending={}
-        self.watermark=0;self.next_funding=None
+        self.watermark=0;self.next_funding=None;self.requires_reconnect=False
     def invalidate(self,reason):
         gap(self.c,reason,self.policy)
         self.good.clear();self.pending.clear();self.first=boundary("1",now())+MINUTE
-        self.last=None;self.watermark=0
+        self.last=None;self.watermark=0;self.requires_reconnect=True
     def tick(self,t):
         c=self.c;ts=int(t["T"]);p=D(t["p"]);q=D(t["v"])
         if not (p>0 and q>0 and t["S"] in ("Buy","Sell")):raise ValueError("Malformed trade")
         row=c.execute("INSERT INTO ticks VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(t["i"],ts,p,q,t["S"])).fetchone()
         if not row:return
         m=boundary("1",ts)
+        if now()-ts>30000 or ts-now()>5000:
+            self.invalidate("stale trade or local clock skew")
+            return
         if ts<self.watermark:
             c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s",(m,))
             older=m<boundary("1",self.watermark)
@@ -254,6 +288,7 @@ def run(stop):
     policy=Policy(fee=D(cfg["fee"]),slip=D(cfg["slip"]),notional=D(cfg["notional"]))
     delay=1
     while not stop.is_set():
+        heartbeat()
         ws=None
         try:
             with db(cfg) as c:
@@ -275,6 +310,7 @@ def run(stop):
                 setting(c,"status","WARMUP")
                 delay=1
                 while not stop.is_set():
+                    heartbeat()
                     if now()-last_ping>15000:ws.send(json.dumps({"op":"ping"}));last_ping=now()
                     try: msg=json.loads(ws.recv())
                     except websocket.WebSocketTimeoutException:msg={}
@@ -284,7 +320,9 @@ def run(stop):
                     topic=msg.get("topic","")
                     with c.transaction():
                         if topic.startswith("publicTrade."):
-                            for t in msg["data"]:engine.tick(t)
+                            for t in msg["data"]:
+                                engine.tick(t)
+                                if engine.requires_reconnect:break
                             last_trade=now()
                         elif topic.startswith("tickers."):
                             data=msg["data"]
@@ -292,6 +330,8 @@ def run(stop):
                         elif topic.startswith("kline."):
                             for k in msg["data"]:engine.confirm(topic.split(".")[1],k)
                         engine.finalize()
+                    if engine.requires_reconnect:
+                        raise RuntimeError("market integrity recovery")
                 gap(c,"service stop",policy)
         except Exception as e:
             LOG.error("engine recovery: %s",type(e).__name__)
