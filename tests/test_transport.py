@@ -68,7 +68,7 @@ class TransportTests(unittest.TestCase):
         r1.get.side_effect=ConnectionError("test disconnect")
         r2=MagicMock();r2.start.return_value=r2
         r2.overflow=False;r2.error=None;r2.depth.return_value=0;r2.stats={}
-        def receive():
+        def receive(timeout=.25):
             return (time.monotonic(),{"topic":"publicTrade.NOTUSDT","data":[{"i":"trade","T":1,"p":"1","v":"1","S":"Buy"}]})
         r2.get.side_effect=receive
         eng=MagicMock();eng.requires_reconnect=False

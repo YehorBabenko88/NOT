@@ -370,3 +370,36 @@ class DBTests(unittest.TestCase):
         self.assertTrue(persist_research(self.c,cfg,3600000))
         self.assertEqual(self.c.execute("SELECT count(*) n FROM report_snapshots").fetchone()["n"],2)
         self.assertEqual(self.c.execute("SELECT count(*) n FROM trades").fetchone()["n"],0)
+
+    def test_primary_long_stop_and_strict_source_after_reopen(self):
+        from unittest.mock import patch
+        from psycopg.rows import dict_row
+        from not_service import Engine,setting
+        from not_core import Policy,MINUTE
+        from decimal import Decimal as D
+        self.c.row_factory=dict_row
+        start=60*MINUTE;clock=[start-MINUTE]
+        with patch("not_service.now",side_effect=lambda:clock[0]):
+            e=Engine(self.c,Policy());e.next_funding=start+100*MINUTE
+            def tick(ts,p,q,i):
+                clock[0]=ts;e.tick({"T":ts,"p":str(p),"v":str(q),"S":"Sell","i":str(i)})
+            for i in range(10):
+                m=start+i*MINUTE
+                tick(m+1000,102,10,2*i);tick(m+59000,100,1,2*i+1)
+                clock[0]=m+MINUTE
+                e.confirm("1",dict(start=m,confirm=True,open="102",high="102",low="100",close="100",volume="11"))
+                clock[0]+=4000;e.finalize()
+            self.c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (%s,101.5,101.5,1,1,0,'OPEN')",(start-MINUTE,))
+            ts=start+10*MINUTE+5000
+            setting(self.c,"paused","true");tick(ts,100,1,"paused")
+            self.assertEqual(self.c.execute("SELECT count(*) n FROM trades").fetchone()["n"],0)
+            setting(self.c,"paused","false");tick(ts+1,100,1,"entry")
+            t=self.c.execute("SELECT * FROM trades WHERE closed_ms IS NULL").fetchone()
+            self.assertEqual(t["direction"],1);self.assertEqual(t["target"],102)
+            self.assertEqual(t["context"]["signal_timeframe"],"1")
+            setting(self.c,"paused","true");tick(ts+2,96,1,"stop")
+            r=self.c.execute("SELECT * FROM trades").fetchone()
+            self.assertEqual(r["reason"],"STOP")
+            self.assertLess(r["gain"],D("-.03"))
+            self.assertEqual(r["exit_quality"],"TICK_MODEL")
+            self.assertEqual(self.c.execute("SELECT state FROM profiles WHERE minute=%s",(r["source_minute"],)).fetchone()["state"],"USED")

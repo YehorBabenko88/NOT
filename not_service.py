@@ -1,5 +1,5 @@
 """Public-data only NOTUSDT paper simulator. Run from protected service directory."""
-import json, logging, os, time, threading, shutil
+import json, logging, os, time, threading, shutil, re
 from pathlib import Path
 from decimal import Decimal as D
 from datetime import datetime, timezone
@@ -409,12 +409,12 @@ class Engine:
         if not (isinstance(ident,(str,int)) and not isinstance(ident,bool) and str(ident) and len(str(ident))<=128 and p>0 and q>0 and side in ("Buy","Sell") and t.get("s","NOTUSDT")=="NOTUSDT"):raise ValueError("Malformed trade")
         ident=str(ident)
         m=boundary("1",ts)
-        if now()-ts>30000 or ts-now()>5000 or ts<self.watermark or (self.last is not None and abs(p/self.last-1)>MAX_JUMP):
+        if now()-ts>30000 or ts-now()>5000 or ts<self.watermark or (self.good and m<=self.good[-1]) or (self.last is not None and abs(p/self.last-1)>MAX_JUMP):
             if c.execute("SELECT 1 FROM ticks WHERE id=%s",(ident,)).fetchone():return
         if now()-ts>30000 or ts-now()>5000:
             self.reject(ident,ts,"stale trade or local clock skew")
             return
-        if ts<self.watermark:
+        if ts<self.watermark or (self.good and m<=self.good[-1]):
             # A finalized profile was built without this trade. A traded (USED) profile keeps its state.
             c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
             c.execute("UPDATE trades SET entry_quality='SOURCE_REVISED' WHERE source_minute=%s",(m,))
@@ -704,11 +704,13 @@ def start_janitor(cfg,stop,interval=600):
     threading.Thread(target=loop,daemon=True,name="cleanup").start()
 def safe(e,cfg):
     """Exception text for logs without secrets from the configuration."""
-    text=(type(e).__name__+": "+str(e))[:400]
+    text=type(e).__name__+": "+str(e)
     for key in ("telegram_token","dsn"):
         if cfg.get(key) and len(str(cfg[key]))>=8:text=text.replace(str(cfg[key]),"***")
+    text=re.sub(r"(?i)(/bot)[0-9]+:[A-Za-z0-9_-]+",r"\1***",text)
+    text=re.sub(r"(?i)(postgres(?:ql)?://)[^\s/]+@",r"\1***@",text)
     if "password" in text.lower():text=type(e).__name__
-    return text
+    return text[:400]
 def await_rest(worker,receiver,stop,fn,*args):
     """Wait outside SQL transactions. Socket receive/ping continue; overflow or
     receiver death aborts the recovery. A delayed frame is never treated as fresh."""
@@ -826,10 +828,14 @@ def run(stop):
                         elif topic.startswith("tickers."):
                             if isinstance(msg.get("data"),dict):engine.ticker(msg["data"])
                         elif topic.startswith("kline."):
-                            for k in msg["data"]:engine.confirm(topic.split(".")[1],k)
+                            for k in msg["data"]:
+                                engine.confirm(topic.split(".")[1],k)
+                                if topic=="kline.1.NOTUSDT" and k.get("confirm") is True:last_trade=time.monotonic()
+                                if engine.requires_reconnect:break
                         # Do not finalize while older queued frames may still contain trades.
-                        if receiver.depth()==0:engine.finalize()
-                        else:engine.finalize(now()-int(max(0,time.monotonic()-received)*1000))
+                        if not engine.requires_reconnect:
+                            if receiver.depth()==0:engine.finalize()
+                            else:engine.finalize(now()-int(max(0,time.monotonic()-received)*1000))
                         if time.monotonic()-report_at>=10:
                             setting(c,"transport",json.dumps({"at":now(),"depth":receiver.depth(),**receiver.stats}))
                             report_at=time.monotonic()

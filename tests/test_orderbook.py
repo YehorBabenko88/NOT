@@ -30,8 +30,14 @@ class BookTests(unittest.TestCase):
         with self.assertRaises(OutOfSync): ob.apply(delta(5, 1))            # delta before snapshot
         ob.apply(snap())
         with self.assertRaises(OutOfSync): ob.apply(delta(100, 1100))       # u not increasing
+        self.assertFalse(ob.synced)
+        ob.apply(snap())
         with self.assertRaises(OutOfSync): ob.apply(delta(101, 1100, seq=9))  # seq decreased
+        self.assertFalse(ob.synced)
+        ob.apply(snap())
         with self.assertRaises(OutOfSync): ob.apply(delta(101, 1100, cts=980))
+        self.assertFalse(ob.synced)
+        ob.apply(snap())
         ob.apply(delta(105, 1100))                                           # gap allowed by default
         strict = OrderBook(strict_u=True); strict.apply(snap())
         with self.assertRaises(OutOfSync): strict.apply(delta(102, 1100))

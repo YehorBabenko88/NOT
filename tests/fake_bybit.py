@@ -97,6 +97,12 @@ def make_rest(market, faults):
             u = urlparse(self.path); q = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path.endswith("instruments-info"):
                 res = {"list": [{"symbol": "NOTUSDT", "status": "Trading", "launchTime": str(market.start-6*3600000)}]}
+            elif u.path.endswith("funding/history"):
+                at=int(q["endTime"])
+                res={"list":[{"fundingRateTimestamp":str(at),"fundingRate":"0.0001","symbol":"NOTUSDT"}]}
+            elif u.path.endswith("mark-price-kline"):
+                at=int(q["start"]);v=str(price(at))
+                res={"list":[[str(at),v,v,v,v]]}
             elif u.path.endswith("kline"):
                 tf = q["interval"]; a = int(q["start"]); b = int(q["end"]); lim = int(q.get("limit", 200))
                 out = []; s = boundary(tf, a)
