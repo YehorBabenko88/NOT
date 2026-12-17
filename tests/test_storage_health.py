@@ -67,6 +67,18 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.count(),50)
         self.assertEqual(self.count("SELECT count(*) AS n FROM tick_ids"),50)
         self.assertIsNone(self.c.execute(INSERT,("t2-1",self.now)).fetchone())
+    def test_default_partition_retains_matching_dedup_until_deleted(self):
+        sh.migrate(self.c,confirm_cleanup=True,log=lambda *a:None)
+        ts=self.now-20*DAY
+        self.c.execute(INSERT,("fallback-old",ts))
+        self.assertEqual(self.count("SELECT count(*) AS n FROM ticks_default"),1)
+        sh.drop_partitions_before(self.c,self.now-DAY)
+        self.assertIsNone(self.c.execute(INSERT,("fallback-old",self.now)).fetchone())
+        from not_service import cleanup
+        from unittest.mock import patch
+        with patch("not_service.now",return_value=self.now):cleanup(self.c,{},batch=10)
+        self.assertEqual(self.count("SELECT count(*) AS n FROM ticks_default"),0)
+        self.assertEqual(self.count("SELECT count(*) AS n FROM tick_ids WHERE id='fallback-old'"),0)
     def test_rollback_keeps_new_rows(self):
         sh.migrate(self.c, confirm_cleanup=True, log=lambda *a: None)
         self.c.execute(INSERT, ("after", self.now))

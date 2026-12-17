@@ -186,6 +186,8 @@ class RestWorker:
             wait = self._last + self.min_interval - self.clock()
             if wait > 0 and self.cancel.wait(wait):
                 future.set_exception(Cancelled("cancelled while rate limited")); continue
+            if self._stop.is_set() or self.cancel.is_set():
+                future.set_exception(Cancelled("worker stopped before request"));continue
             self._last = self.clock()
             try:
                 future.set_result(fn(*args, **kwargs)); self.stats["done"] += 1

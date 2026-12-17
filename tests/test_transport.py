@@ -115,3 +115,18 @@ class TransportTests(unittest.TestCase):
             self.assertFalse((Path(tmp)/"heartbeat").exists())
             with patch("not_service._last_beat",0):heartbeat()
             self.assertTrue((Path(tmp)/"heartbeat").exists())
+
+    def test_prefetch_skips_duplicate_first_recovery_tick(self):
+        from not_service import prepare_recovery
+        from decimal import Decimal as D
+        import threading
+        c=MagicMock()
+        trade=dict(id=1,unmonitored_ms=1000,funding_at=9999999,entry=D(100),target=D(102),stop=D(97),direction=1,fee=D(".00055"),slip=D(".0002"))
+        c.execute.side_effect=[MagicMock(fetchone=lambda:trade),iter([{"id":"seen"}])]
+        e=MagicMock()
+        msg={"topic":"publicTrade.NOTUSDT","data":[{"i":"seen","T":60001},{"i":"new","T":60002}]}
+        rows=[[0,D(100),D(101),D(99),D(100),D(1)],[60000,D(100),D(101),D(99),D(100),D(1)]]
+        with patch("not_service.now",return_value=60002),patch("not_service.await_rest",return_value=rows) as call:
+            prepare_recovery(c,e,msg,{},MagicMock(),MagicMock(),threading.Event())
+        self.assertEqual(call.call_args.args[-1],60002)
+        self.assertEqual(e.klines(0,60002),rows)

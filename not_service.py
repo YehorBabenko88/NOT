@@ -555,6 +555,12 @@ def cleanup(c,cfg,stop=None,batch=20000):
                 with c.transaction():
                     ensure_partitions(c,t,days_ahead=7)
                     dropped=drop_partitions_before(c,before)
+                    # The default partition is not dropped. Delete expired fallback
+                    # rows using globally unique identity and their actual timestamp.
+                    stale=c.execute("DELETE FROM ticks_default WHERE (id,ts) IN (SELECT id,ts FROM ticks_default WHERE ts<%s LIMIT %s) RETURNING id,ts",(before,batch)).fetchall()
+                    if stale:
+                        with c.cursor() as cur:cur.executemany("DELETE FROM tick_ids WHERE id=%s AND ts=%s",[(r["id"],r["ts"]) for r in stale])
+                removed[name]=len(stale)
                 setting(c,"partition_cleanup",json.dumps({"at":t,"dropped":dropped}))
                 continue
         while not (stop and stop.is_set()):
@@ -636,18 +642,30 @@ def prepare_recovery(c,engine,msg,cfg,worker,receiver,stop):
     if not msg.get("topic","").startswith("publicTrade."):return
     trade=c.execute("SELECT * FROM trades WHERE closed_ms IS NULL").fetchone()
     if not trade:return
-    times=[]
+    events=[]
     for t in msg.get("data",[]):
-        try:times.append(int(t["T"]))
-        except (KeyError,TypeError,ValueError):continue
-    if not times:return
-    first=times[0]
+        try:
+            ts=int(t["T"]);ident=t["i"]
+            if not isinstance(ident,(str,int)) or isinstance(ident,bool):continue
+            if now()-ts>30000 or ts-now()>5000:continue
+            events.append((str(ident),ts))
+        except (KeyError,TypeError,ValueError,OverflowError):continue
+    if not events:return
     since=trade["unmonitored_ms"]
-    if since is not None and boundary("1",first)-boundary("1",since)<=REPLAY_LIMIT:
-        rows=await_rest(worker,receiver,stop,minute_klines,cfg,boundary("1",since),first)
-        engine.klines=lambda a,b:rows if (a,b)==(boundary("1",since),first) else (_ for _ in ()).throw(RuntimeError("replay cache boundary changed"))
+    if since is not None:
+        known={r["id"] for r in c.execute("SELECT id FROM ticks WHERE id=ANY(%s)",([i for i,_ in events],))}
+        events=[(i,t) for i,t in events if i not in known]
+        if not events:return
+        first=events[0][1]
+        if boundary("1",first)-boundary("1",since)<=REPLAY_LIMIT:
+            rows=await_rest(worker,receiver,stop,minute_klines,cfg,boundary("1",since),first)
+            engine.klines=lambda a,b:rows if (a,b)==(boundary("1",since),first) else (_ for _ in ()).throw(RuntimeError("replay cache boundary changed"))
+            # If replay resolves before funding, no historical funding API is needed.
+            if [r[0] for r in rows if r[0]<=boundary("1",first)]==list(range(boundary("1",since),boundary("1",first)+MINUTE,MINUTE)):
+                preview=replay_interval(trade,[r for r in rows if r[0]<=boundary("1",first)],frozen(trade),since,first)
+                if preview and (not trade.get("funding_at") or preview["ts"]<trade["funding_at"]):return
     at=trade.get("funding_at")
-    if at and max(times)>=at:
+    if at and max(t for _,t in events)>=at:
         rate=await_rest(worker,receiver,stop,historical_funding,cfg,at)
         engine.funding_lookup=lambda t:rate if t==at else (_ for _ in ()).throw(RuntimeError("funding cache boundary changed"))
 
@@ -659,6 +677,8 @@ def run(stop):
     while not stop.is_set():
         heartbeat()
         receiver=None;worker=None
+        session_cancel=threading.Event()
+        session_cfg=dict(cfg,_cancel=session_cancel)
         try:
             with db(cfg) as c:
                 if not c.execute("SELECT pg_try_advisory_lock(924301) AS ok").fetchone()["ok"]:
@@ -677,8 +697,9 @@ def run(stop):
                 for tf in (*INTERVALS,"Y"):refresh(c,tf)
                 topics=["publicTrade.NOTUSDT","tickers.NOTUSDT",*["kline."+tf+".NOTUSDT" for tf in INTERVALS]]
                 if cfg.get("book_diagnostics",True):topics.append("orderbook.50.NOTUSDT")
-                receiver=BoundedReceiver(lambda:websocket.create_connection(cfg["ws"],timeout=2),topics,maxsize=int(cfg.get("receiver_queue_frames",20000)),cancel=stop).start()
-                worker=RestWorker(maxsize=8,cancel=stop)
+                receiver=BoundedReceiver(lambda:websocket.create_connection(cfg["ws"],timeout=2),topics,maxsize=int(cfg.get("receiver_queue_frames",20000)),cancel=stop)
+                receiver.start()
+                worker=RestWorker(maxsize=8,cancel=session_cancel)
                 def no_live_rest(*args):raise RuntimeError("missing prefetched recovery input")
                 engine=Engine(c,policy,klines=no_live_rest,funding_lookup=no_live_rest)
                 engine.book_enabled=bool(cfg.get("book_diagnostics",True))
@@ -693,7 +714,7 @@ def run(stop):
                     if time.monotonic()-received>20 or time.monotonic()-last_trade>90:raise RuntimeError("stale market stream or receiver backlog")
                     topic=msg.get("topic","")
                     engine.klines=no_live_rest;engine.funding_lookup=no_live_rest
-                    prepare_recovery(c,engine,msg,cfg,worker,receiver,stop)
+                    prepare_recovery(c,engine,msg,session_cfg,worker,receiver,stop)
                     if not catchup_done and len(engine.good)==policy.warmup-1 and any(now()>=due for _,due in engine.pending.values()):
                         # Last REST catch-up before READY, outside the live frame transaction.
                         backfill_tf(c,cfg,"1",stop)
@@ -730,6 +751,7 @@ def run(stop):
                     if len(engine.good)>=policy.warmup and time.monotonic()-connected_at>=600:delay=1
                 gap(c,"service stop",policy)
         except Exception as e:
+            session_cancel.set()
             if receiver:receiver.close();receiver=None
             if worker:worker.close();worker=None
             LOG.error("engine recovery: %s",safe(e,cfg))
@@ -741,6 +763,7 @@ def run(stop):
             import random
             stop.wait(delay+random.uniform(0,min(delay*.2,5)));delay=min(60,delay*2)
         finally:
+            session_cancel.set()
             if receiver:receiver.close()
             if worker:worker.close()
 if __name__=="__main__":
