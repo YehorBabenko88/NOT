@@ -164,7 +164,7 @@ def replay_interval(trade, candles, policy, since, through):
         # A guard cannot be retrospectively executed before settlement if there were
         # no observed trades in its minute. Post-settlement execution must charge funding.
         result=settle_outage(dict(trade,funding_at=None),[(start,o,h,l,close)],policy,since)
-        if guard and start>=guard-MINUTE and (result is None or start>=guard):
+        if guard and start>=guard-MINUTE:
             early=exit_trade(trade,o,policy)
             if early is None:
                 x=execution(o,trade["direction"],policy,False)
@@ -172,7 +172,8 @@ def replay_interval(trade, candles, policy, since, through):
             result=dict(early,ts=start)
         if result:
             both=(l<=trade["stop"] and h>=trade["target"]) if trade["direction"]==1 else (h>=trade["stop"] and l<=trade["target"])
-            return dict(result,quality="OHLC_BOTH" if both else "OHLC_REPLAY")
+            quality="OHLC_GUARD" if result["reason"]=="FUNDING_GUARD" else "OHLC_BOTH" if both and result["reason"]=="STOP" else "OHLC_REPLAY"
+            return dict(result,quality=quality)
     return None
 
 def cluster_features(profile,rows):

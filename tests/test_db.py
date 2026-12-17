@@ -292,3 +292,17 @@ class DBTests(unittest.TestCase):
         self.assertEqual(r["funding"],D(".101"))
         self.assertEqual(r["funding_quality"],"HISTORICAL_RATE_MARK_PROXY")
         self.assertEqual(self.c.execute("SELECT settlement_ms FROM funding_audit").fetchone()["settlement_ms"],60000)
+
+    def test_background_history_repair_only_fills_holes(self):
+        import threading
+        from unittest.mock import patch
+        from psycopg.rows import dict_row
+        from not_service import repair_history
+        self.c.row_factory=dict_row
+        self.c.execute("INSERT INTO candles VALUES ('1',0,1,1,1,1,1)")
+        self.c.execute("INSERT INTO history_gaps VALUES ('1',0,120000,1,0)")
+        rows=[["0","2","2","2","2","1"],["60000","3","3","3","3","1"]]
+        with patch("not_service.now",return_value=180000),patch("not_service.rest",return_value={"list":rows}):
+            self.assertEqual(repair_history(self.c,{},threading.Event()),1)
+        self.assertEqual(self.c.execute("SELECT c FROM candles ORDER BY start_ms").fetchall(),[{"c":1},{"c":3}])
+        self.assertEqual(self.c.execute("SELECT count(*) n FROM history_gaps").fetchone()["n"],0)

@@ -30,7 +30,7 @@ def stats(c,since=0):
         count(*) FILTER(WHERE direction=1) longs,count(*) FILTER(WHERE direction=-1) shorts,
         count(*) FILTER(WHERE reason='TARGET') targets,count(*) FILTER(WHERE reason='STOP') stops,
         count(*) FILTER(WHERE reason='OUTAGE_STOP') outages,count(*) FILTER(WHERE reason='FUNDING_GUARD') guards,
-        count(*) FILTER(WHERE exit_quality IN ('BOUNDARY_AMBIGUOUS','SYNTHETIC_STOP','OHLC_BOTH')) uncertain,
+        count(*) FILTER(WHERE exit_quality IN ('BOUNDARY_AMBIGUOUS','SYNTHETIC_STOP','OHLC_BOTH','TICK_DATA_MISMATCH')) uncertain,
         count(*) FILTER(WHERE exit_quality='LEGACY') legacy,
         count(*) FILTER(WHERE exit_quality='TICK_MODEL' AND entry_quality='MATCH_AT_ENTRY') tick_n,
         coalesce(sum(pnl) FILTER(WHERE exit_quality='TICK_MODEL' AND entry_quality='MATCH_AT_ENTRY' AND funding_quality='NONE'),0) tick_pnl,
@@ -50,7 +50,7 @@ def stats(c,since=0):
 def loop(cfg,stop):
     base="https://api.telegram.org/bot"+cfg["telegram_token"]+"/"
     chat=int(cfg["telegram_chat_id"]); user=int(cfg["telegram_user_id"])
-    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Исследование POC"},{"text":"Достоверность"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
+    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Исследование POC"},{"text":"Достоверность"},{"text":"Сервис"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
     def call(method,**data):
         r=requests.post(base+method,json=data,timeout=(5,35));r.raise_for_status()
         j=r.json()
@@ -95,6 +95,11 @@ def loop(cfg,stop):
                             elif cmd in ("Достоверность","/confidence"):
                                 rows=c.execute("SELECT entry_quality,exit_quality,funding_quality,count(*) n,coalesce(sum(gain*notional),0) pnl FROM trades WHERE closed_ms IS NOT NULL GROUP BY 1,2,3 ORDER BY 1,2,3").fetchall()
                                 response="Достоверность модели (не реальные исполнения)\n"+"\n".join(f"{r['entry_quality']} / {r['exit_quality']} / {r['funding_quality']}: {r['n']} | {r['pnl']:.4f} USDT" for r in rows)
+                            elif cmd in ("Сервис","/health"):
+                                rows=c.execute("SELECT key,value FROM settings WHERE key IN ('status','history_progress','history_repair','system_health','disk_guard','cleanup') ORDER BY key").fetchall()
+                                cp=c.execute("SELECT ts,price FROM market_checkpoint").fetchone()
+                                response="NOT • служба\n"+"\n".join(f"{r['key']}: {r['value']}" for r in rows)
+                                if cp:response+=f"\nПоследний принятый тик: {datetime.fromtimestamp(cp['ts']/1000,timezone.utc):%d.%m %H:%M:%S} UTC"
                             elif cmd in ("Качество данных","/quality"):
                                 g=c.execute("SELECT count(*) n FROM gaps").fetchone()["n"]
                                 h=c.execute("SELECT tf,sum(missing_count) n FROM history_gaps GROUP BY tf ORDER BY tf").fetchall()

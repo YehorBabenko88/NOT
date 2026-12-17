@@ -87,4 +87,8 @@ class CoreTests(unittest.TestCase):
         rows=[(MINUTE,D(100),D(100),D(100),D(100),D(0)),(2*MINUTE,D(100),D(101),D(99),D(100),D(1))]
         result=replay_interval(t,rows,p,MINUTE,3*MINUTE)
         self.assertEqual((result["reason"],result["ts"]),("FUNDING_GUARD",2*MINUTE))
+    def test_guard_open_precedes_intraminute_stop(self):
+        p=Policy();t=candidate(D(100),D(102),p);t["funding_at"]=2*MINUTE
+        r=replay_interval(t,[(MINUTE,D(100),D(104),D(95),D(100),D(1))],p,MINUTE,2*MINUTE)
+        self.assertEqual((r["reason"],r["quality"]),("FUNDING_GUARD","OHLC_GUARD"))
 if __name__=="__main__":unittest.main()

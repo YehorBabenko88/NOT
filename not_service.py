@@ -1,5 +1,5 @@
 """Public-data only NOTUSDT paper simulator. Run from protected service directory."""
-import json, logging, os, time, threading
+import json, logging, os, time, threading, shutil
 from pathlib import Path
 from decimal import Decimal as D
 from datetime import datetime, timezone
@@ -286,6 +286,9 @@ class Engine:
                     result["gain"]=net_return(trade["entry"],result["exit"],trade["direction"],pol.fee,trade.get("funding",D(0)))
                 record(c,trade,result,settled_at)
                 return True
+        if trade.get("funding_at") and ts>=trade["funding_at"]:
+            # Missing path means we cannot know whether the position survived settlement.
+            trade=dict(trade,funding_quality="UNKNOWN_OUTAGE")
         record(c,trade,exit_trade(trade,trade["stop"],pol,True),ts)
         return True
     def apply_funding(self,trade,price):
@@ -307,6 +310,9 @@ class Engine:
         if close(self.c,trade,p,ts):return
         if ts>=funding_at-MINUTE:
             close_at(self.c,trade,p,ts,"FUNDING_GUARD")
+    def flag_minute(self,m):
+        self.c.execute("UPDATE trades SET entry_quality='ENTRY_MINUTE_MISMATCH' WHERE opened_ms>=%s AND opened_ms<%s AND entry_quality<>'SOURCE_REVISED'",(m,m+MINUTE))
+        self.c.execute("UPDATE trades SET exit_quality='TICK_DATA_MISMATCH' WHERE closed_ms>=%s AND closed_ms<%s AND exit_quality='TICK_MODEL'",(m,m+MINUTE))
     def reject(self,ident,ts,reason):
         self.c.execute("INSERT INTO rejected_ticks(received_ms,trade_id,event_ms,reason) VALUES (%s,%s,%s,%s)",(now(),ident,ts,reason))
         self.invalidate(reason)
@@ -328,6 +334,7 @@ class Engine:
             # A finalized profile was built without this trade. A traded (USED) profile keeps its state.
             c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
             c.execute("UPDATE trades SET entry_quality='SOURCE_REVISED' WHERE source_minute=%s",(m,))
+            self.flag_minute(m)
             c.execute("UPDATE poc_research SET data_quality='SOURCE_REVISED' WHERE minute=%s",(m,))
             c.execute("UPDATE minute_quality SET status='LATE_TICK',detail='late public trade after finalization' WHERE minute=%s",(m,))
             older=m<boundary("1",self.watermark)
@@ -365,7 +372,7 @@ class Engine:
             return
         if len(self.good)<self.policy.warmup or now()-ts>5000:return
         if not self.next_funding or self.next_funding-ts<120000:return
-        if c.execute("SELECT value FROM settings WHERE key='paused'").fetchone()["value"]=="true":return
+        if c.execute("SELECT 1 FROM settings WHERE key IN ('paused','disk_guard') AND value='true' LIMIT 1").fetchone():return
         short_bound,long_bound=target_bounds(p,self.policy)
         short=c.execute("SELECT minute,delta_poc FROM profiles WHERE state='OPEN' AND minute+60000<=%s AND delta_poc<=%s ORDER BY delta_poc DESC,minute DESC LIMIT 1",(ts,short_bound)).fetchone()
         long=c.execute("SELECT minute,delta_poc FROM profiles WHERE state='OPEN' AND minute+60000<=%s AND delta_poc>=%s ORDER BY delta_poc ASC,minute DESC LIMIT 1",(ts,long_bound)).fetchone()
@@ -414,7 +421,7 @@ class Engine:
             elif (not profile or profile["buy"]+profile["sell"]!=volume or
                 min(profile["bins"])!=low or max(profile["bins"])!=high):
                 # Volume agreement is necessary but not a proof of tick completeness.
-                c.execute("UPDATE trades SET entry_quality='ENTRY_MINUTE_MISMATCH' WHERE opened_ms>=%s AND opened_ms<%s AND entry_quality<>'SOURCE_REVISED'",(m,m+MINUTE))
+                self.flag_minute(m)
                 self.invalidate("minute volume or price range mismatch");return
             else:
                 target=profile["delta_poc"]
@@ -466,6 +473,19 @@ class Engine:
                 reconcile_profiles(c,m)
             setting(c,"status","READY" if len(self.good)==self.policy.warmup else "WARMUP")
 RETENTION={"tick_retention_hours":24,"cluster_retention_days":7,"profile_retention_days":7,"gap_retention_days":90}
+def system_health(c,cfg):
+    # Local service volume only; PostgreSQL may live on a different physical volume.
+    location=CFG.parent if CFG.parent.exists() else ROOT
+    disk=shutil.disk_usage(location)
+    min_bytes=int(float(cfg.get("min_local_disk_gb",1))*1024**3)
+    if min_bytes<0:raise ValueError("min_local_disk_gb must be nonnegative")
+    low=disk.free<min_bytes
+    size=c.execute("SELECT pg_database_size(current_database()) AS n").fetchone()["n"]
+    data={"at":now(),"local_free_bytes":disk.free,"local_total_bytes":disk.total,"db_bytes":size,"local_disk_low":low}
+    with c.transaction():
+        setting(c,"system_health",json.dumps(data))
+        setting(c,"disk_guard","true" if low else "false")
+    return data
 def cleanup(c,cfg,stop=None,batch=20000):
     """Bounded-batch removal of material nothing reads any more:
     raw trades (1m candles and profiles keep the result), per-price clusters and
@@ -497,6 +517,33 @@ def cleanup(c,cfg,stop=None,batch=20000):
     setting(c,"cleanup",json.dumps(dict(removed,at=t)))
     return removed
 _janitor=False
+def repair_history(c,cfg,stop,limit=5):
+    """Retry tracked historical windows without reconnect or network I/O in a transaction.
+    Do not overwrite any previously stored candle: the operation only fills holes."""
+    repaired=0
+    windows=c.execute("SELECT tf,start_ms,end_ms FROM history_gaps ORDER BY checked_ms LIMIT %s",(limit,)).fetchall()
+    for r in windows:
+        if stop.is_set():break
+        tf,start,end=r["tf"],r["start_ms"],r["end_ms"]
+        if tf not in INTERVALS or end>boundary(tf,now()):continue
+        rows=rest(cfg,"kline",interval=tf,start=start,end=end-1,limit=1000)["list"]
+        expected=set();m=start
+        while m<end:expected.add(m);m=next_boundary(tf,m)
+        with c.transaction():
+            for row in rows:
+                try:row=ohlcv(row)
+                except ValueError:continue
+                if row[0] in expected:
+                    repaired+=c.execute("INSERT INTO candles VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",(tf,*row)).rowcount
+            existing={r["start_ms"] for r in c.execute("SELECT start_ms FROM candles WHERE tf=%s AND start_ms>=%s AND start_ms<%s",(tf,start,end))}
+            missing=len(expected-existing)
+            if missing:
+                c.execute("UPDATE history_gaps SET missing_count=%s,checked_ms=%s WHERE tf=%s AND start_ms=%s AND end_ms=%s",(missing,now(),tf,start,end))
+            else:
+                c.execute("DELETE FROM history_gaps WHERE tf=%s AND start_ms=%s AND end_ms=%s",(tf,start,end))
+        stop.wait(.12)
+    setting(c,"history_repair",json.dumps({"at":now(),"inserted":repaired}))
+    return repaired
 def start_janitor(cfg,stop,interval=600):
     global _janitor
     if _janitor:return
@@ -507,8 +554,11 @@ def start_janitor(cfg,stop,interval=600):
             wait=interval
             try:
                 with db(cfg) as c:
+                    system_health(c,cfg)
                     removed=cleanup(c,cfg,stop)
                 if any(removed.values()):LOG.info("cleanup removed %s",removed)
+                with db(cfg) as c:
+                    repair_history(c,cfg,stop)
             except Exception as e:
                 LOG.warning("cleanup failed: %s",safe(e,cfg))
     threading.Thread(target=loop,daemon=True,name="cleanup").start()
@@ -532,6 +582,7 @@ def run(stop):
                     raise RuntimeError("another engine owns database")
                 c.execute((ROOT/"schema.sql").read_text())
                 gap(c,"startup/reconnect",policy)
+                system_health(c,cfg)
                 start_janitor(cfg,stop)
                 if cfg.get("telegram_token"):
                     from telegram_ui import start_once
@@ -561,7 +612,15 @@ def run(stop):
                     with c.transaction():
                         if topic.startswith("publicTrade."):
                             for t in msg["data"]:
-                                engine.tick(t)
+                                try:engine.tick(t)
+                                except ValueError:
+                                    # Persist an incident, not malformed market data or raw payloads.
+                                    ident=t.get("i") if isinstance(t,dict) else None
+                                    ts=t.get("T") if isinstance(t,dict) else None
+                                    try:ts=int(ts)
+                                    except (TypeError,ValueError,OverflowError):ts=None
+                                    if ts is not None and not -2**63<=ts<2**63:ts=None
+                                    engine.reject(str(ident)[:128] if ident is not None else None,ts,"malformed public trade")
                                 if engine.requires_reconnect:break
                             last_trade=now()
                         elif topic.startswith("tickers."):
