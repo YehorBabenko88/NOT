@@ -211,7 +211,7 @@ class DBTests(unittest.TestCase):
         for i in range(30):
             self.c.execute("INSERT INTO candles VALUES ('5',%s,1,%s,1,%s,1)",(i*300000,200,100 if i<29 else 1))
         refresh(self.c,"5")
-        self.c.execute("INSERT INTO candles VALUES ('5',%s,1,200,1,200,1)",(29*300000,))
+        self.c.execute("INSERT INTO candles VALUES ('5',%s,1,200,1,200,1)",(30*300000,))
         refresh(self.c,"5")
         data=self.c.execute("SELECT data FROM analytics WHERE tf='5'").fetchone()["data"]
         self.assertIn(["SMA","9","UP"],data["price_cross"])
@@ -359,3 +359,14 @@ class DBTests(unittest.TestCase):
             self.assertEqual(self.c.execute("SELECT count(*) n FROM candles WHERE tf='Y'").fetchone()["n"],0)
             candle(self.c,"M",[ms(2025,12),2,3,1,2,1]);annual(self.c)
             self.assertEqual(self.c.execute("SELECT v FROM candles WHERE tf='Y'").fetchone()["v"],12)
+
+    def test_persistent_report_snapshot_and_no_trade_mutation(self):
+        from psycopg.rows import dict_row
+        from report_store import persist,persist_research
+        self.c.row_factory=dict_row
+        cfg={"fee":".00055","slip":".0002"}
+        self.assertTrue(persist(self.c,cfg,3600000))
+        self.assertFalse(persist(self.c,cfg,3600000))
+        self.assertTrue(persist_research(self.c,cfg,3600000))
+        self.assertEqual(self.c.execute("SELECT count(*) n FROM report_snapshots").fetchone()["n"],2)
+        self.assertEqual(self.c.execute("SELECT count(*) n FROM trades").fetchone()["n"],0)

@@ -50,7 +50,7 @@ def stats(c,since=0):
 def loop(cfg,stop):
     base="https://api.telegram.org/bot"+cfg["telegram_token"]+"/"
     chat=int(cfg["telegram_chat_id"]); user=int(cfg["telegram_user_id"])
-    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Исследование POC"},{"text":"Достоверность"},{"text":"Сервис"}],[{"text":"Эксперименты"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
+    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Исследование POC"},{"text":"Достоверность"},{"text":"Сервис"}],[{"text":"Эксперименты"},{"text":"Архив статистики"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
     def call(method,**data):
         r=requests.post(base+method,json=data,timeout=(5,35));r.raise_for_status()
         j=r.json()
@@ -71,11 +71,12 @@ def loop(cfg,stop):
                     if cmd in ("Эксперименты","/experiments"):
                         # Dedicated read-only connection; never nest report transactions
                         # inside the command's write transaction.
-                        from research_report import telegram_summary
+                        from research_report import telegram_summary,telegram_text
                         with db(cfg) as report_conn:
-                            response=telegram_summary(report_conn,days=7)
+                            snap=report_conn.execute("SELECT asof_ms,data FROM report_snapshots WHERE kind='shadow_7d' ORDER BY asof_ms DESC LIMIT 1").fetchone()
+                            response=telegram_text(snap["data"])+"\nСнимок UTC: "+datetime.fromtimestamp(snap["asof_ms"]/1000,timezone.utc).strftime("%d.%m %H:%M") if snap else telegram_summary(report_conn,days=7)
                         with db(cfg) as c:setting(c,"tg_offset",n)
-                        call("sendMessage",chat_id=chat,text=response,reply_markup=buttons)
+                        call("sendMessage",chat_id=chat,text=response[:3800],reply_markup=buttons)
                         offset=n
                         continue
                     with db(cfg) as c:
@@ -110,6 +111,9 @@ def loop(cfg,stop):
                                 cp=c.execute("SELECT ts,price FROM market_checkpoint").fetchone()
                                 response="NOT • служба\n"+"\n".join(f"{r['key']}: {r['value']}" for r in rows)
                                 if cp:response+=f"\nПоследний принятый тик: {datetime.fromtimestamp(cp['ts']/1000,timezone.utc):%d.%m %H:%M:%S} UTC"
+                            elif cmd in ("Архив статистики","/archive"):
+                                rows=c.execute("SELECT kind,asof_ms,data FROM report_snapshots WHERE kind='primary' ORDER BY asof_ms DESC LIMIT 5").fetchall()
+                                response="Сохранённые почасовые снимки (UTC)\n"+"\n".join(f"{datetime.fromtimestamp(r['asof_ms']/1000,timezone.utc):%d.%m %H:%M}: n={r['data']['all']['n']} PnL={r['data']['all']['pnl']} USDT" for r in rows) if rows else "Снимки ещё не созданы"
                             elif cmd in ("Качество данных","/quality"):
                                 g=c.execute("SELECT count(*) n FROM gaps").fetchone()["n"]
                                 h=c.execute("SELECT tf,sum(missing_count) n FROM history_gaps GROUP BY tf ORDER BY tf").fetchall()
@@ -118,7 +122,8 @@ def loop(cfg,stop):
                                 k=c.execute("SELECT value FROM settings WHERE key='cleanup'").fetchone()
                                 audit=c.execute("SELECT status,count(*) n FROM minute_quality GROUP BY status").fetchall()
                                 rejected=c.execute("SELECT reason,count(*) n FROM rejected_ticks GROUP BY reason ORDER BY n DESC LIMIT 10").fetchall()
-                                response=("Событий восстановления: "+str(g)+"\nКачество минут: "+str(audit)+"\nОтклонённые тики: "+str(rejected)+"\nИсторические пропуски: "+str(h)+"\nPOC: "+str(q)+
+                                roll=c.execute("SELECT tf,status,count(*) n FROM rollup_audit GROUP BY 1,2 ORDER BY 1,2").fetchall()
+                                response=("Событий восстановления: "+str(g)+"\nКачество минут: "+str(audit)+"\nСвёртки TF: "+str(roll)+"\nОтклонённые тики: "+str(rejected)+"\nИсторические пропуски: "+str(h)+"\nPOC: "+str(q)+
                                           "\nРазмер таблиц, МБ: "+", ".join(f"{r['t']}={r['b']/1048576:.1f}" for r in z)+
                                           "\nПоследняя очистка: "+(k["value"] if k else "ещё не выполнялась"))
                             elif cmd in ("Сделка","/trade"):
@@ -136,7 +141,7 @@ def loop(cfg,stop):
                                 h=c.execute("SELECT coalesce(sum(missing_count),0) AS n FROM history_gaps").fetchone()["n"]
                                 response="NOT paper-only\n"+str(r)+"\nНеподтвержденные исторические свечи: "+str(h)
                             setting(c,"tg_offset",n)
-                    call("sendMessage",chat_id=chat,text=response,reply_markup=buttons)
+                    call("sendMessage",chat_id=chat,text=response[:3800],reply_markup=buttons)
                 else:
                     with db(cfg) as c:setting(c,"tg_offset",n)
                 offset=n

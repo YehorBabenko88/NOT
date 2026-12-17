@@ -34,6 +34,11 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((t["reason"], t["closed"]), ("TARGET", at(5)))
         self.assertEqual(t["gain"], candidate(D(100), D(102), Policy())["potential"])
 
+    def test_empty_minute_cannot_fill(self):
+        bars=flat(2)+[replace(bar(2,100,100,100,100),volume=D(0))]+flat(3,3)
+        r=simulate(bars,[Poc(at(0),D(102),D(5))],A)
+        self.assertGreaterEqual(r["events"]["A"]["fill_rejected"],1)
+        self.assertTrue(all(t["opened"]!=at(2) for t in only(r)))
     def test_no_lookahead(self):
         bars = flat(5) + [bar(5, 100, "102.5", "99.9", 102)] + flat(30, 6, 102) + [bar(36, 102, 102, "97.9", 98)] + flat(10, 37, 98)
         pocs = [Poc(at(0), D(102), D(5)), Poc(at(10), D(98), D(-5)), Poc(at(20), D(105), D(3))]

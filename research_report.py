@@ -20,8 +20,8 @@ def now_ms():
 def load(c, start, end):
     """Bars and verified POCs in [start, end). Only POCs whose source minute matched at
     finalization and was never revised by a late trade are research inputs."""
-    bars = [Bar(r["start_ms"], r["o"], r["h"], r["l"], r["c"]) for r in c.execute(
-        "SELECT start_ms,o,h,l,c FROM candles WHERE tf='1' AND start_ms>=%s AND start_ms<%s ORDER BY start_ms", (start, end))]
+    bars = [Bar(r["start_ms"], r["o"], r["h"], r["l"], r["c"],r["v"]) for r in c.execute(
+        "SELECT start_ms,o,h,l,c,v FROM candles WHERE tf='1' AND start_ms>=%s AND start_ms<%s ORDER BY start_ms", (start, end))]
     pocs = [Poc(r["minute"], r["target"], r["signed_delta"], r["volume"]) for r in c.execute(
         "SELECT minute,target,signed_delta,volume FROM poc_research WHERE data_quality='MATCH_AT_FINALIZATION' "
         "AND minute>=%s AND minute<%s ORDER BY minute", (start, end))]
@@ -53,7 +53,7 @@ def build(c, days=30, end=None, with_sensitivity=True, costs=Costs(), folds=5):
     end = end or now_ms() // MINUTE * MINUTE
     start = end - days * DAY
     with c.transaction():
-        c.execute("SET TRANSACTION READ ONLY")
+        c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         bars, pocs, surv = load(c, start, end)
     result = simulate(bars, pocs, PORTFOLIOS, costs)
     trades = result["trades"]
@@ -61,7 +61,7 @@ def build(c, days=30, end=None, with_sensitivity=True, costs=Costs(), folds=5):
                         **result["events"][s.name]) for s in PORTFOLIOS}
     report = {"generated_ms": now_ms(), "from_ms": start, "to_ms": end, "bars": len(bars), "pocs": len(pocs),
               "assumptions": {"fee": str(costs.fee), "slip": str(costs.slip), "funding_hours": costs.funding_hours,
-                              "funding_guard": costs.funding_guard, "fill": "next 1m open", "ambiguous_bar": "STOP first"},
+                              "funding_guard": costs.funding_guard, "fill": "next nonempty 1m open (zero-volume pending rejected)", "ambiguous_bar": "STOP first"},
               "poc_lifecycle": result["pocs"], "portfolios": per,
               "walk_forward": walk_forward(trades, start, end, folds) if bars else None,
               "survival": survival_report(surv, end)}

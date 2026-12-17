@@ -34,7 +34,7 @@ ZERO = D(0)
 
 @dataclass(frozen=True)
 class Bar:
-    minute: int; o: D; h: D; l: D; c: D
+    minute: int; o: D; h: D; l: D; c: D; volume: D = D(1)
 
 @dataclass(frozen=True)
 class Poc:
@@ -102,13 +102,16 @@ class _Indicators:
 @dataclass
 class _Position:
     spec: Spec; poc: Poc; direction: int; entry: D; target: D; stop: D; opened: int; decided: int
-    decision_price: D; funding: D = ZERO
+    decision_price: D; funding: D = ZERO; funding_through: int = 0
 
 def simulate(bars, pocs, specs=PORTFOLIOS, costs=Costs(), horizon_ms=7 * DAY):
     """Returns {"trades": [...], "events": counters, "pocs": lifecycle counters}."""
     bars = sorted(bars, key=lambda b: b.minute)
+    if any(b.minute%MINUTE or b.volume<0 for b in bars) or len({b.minute for b in bars})!=len(bars):
+        raise ValueError("unique aligned 1m bars required")
     by_minute = {}
     for p in pocs:
+        if p.minute%MINUTE:raise ValueError("unaligned minute POC")
         by_minute.setdefault(p.minute, []).append(p)
     active = []                      # sorted (target, minute) for range removal / nearest search
     arrival = deque()                # keys in minute order, for O(1) amortized expiry
@@ -147,6 +150,8 @@ def simulate(bars, pocs, specs=PORTFOLIOS, costs=Costs(), horizon_ms=7 * DAY):
         for name, order in list(pending.items()):
             del pending[name]
             spec, poc = order["spec"], order["poc"]; pol = policies[name]
+            if bar.volume==0:
+                events[name]["fill_rejected"]+=1;continue
             sig = candidate(bar.o, poc.target, pol)
             if not sig or sig["direction"] != order["direction"]:
                 events[name]["fill_rejected"] += 1; continue
@@ -157,20 +162,24 @@ def simulate(bars, pocs, specs=PORTFOLIOS, costs=Costs(), horizon_ms=7 * DAY):
                 stop = sig["entry"] * (1 - D(sig["direction"]) * dist)
             used[name].add(poc.minute)
             positions[name] = _Position(spec, poc, sig["direction"], sig["entry"], poc.target, stop,
-                                        bar.minute, order["decided"], order["price"])
+                                        bar.minute, order["decided"], order["price"],funding_through=bar.minute//(costs.funding_hours*3600000)*(costs.funding_hours*3600000))
         # 2. Manage open positions on this bar (fill bar included, from its open).
         settle = next_settlement(bar.minute, costs.funding_hours)
         for name, pos in list(positions.items()):
             pol = policies[name]; t = dict(direction=pos.direction, stop=pos.stop, target=pos.target,
                                            entry=pos.entry, funding=pos.funding)
-            if costs.funding_guard and bar.minute == settle - MINUTE:
+            if bar.volume==0:continue
+            step=costs.funding_hours*3600000
+            elapsed=max(0,(bar.minute-pos.funding_through)//step)
+            if elapsed:
+                pos.funding+=D(pos.direction)*costs.funding_rate*bar.o*elapsed
+                pos.funding_through+=elapsed*step;t["funding"]=pos.funding
+            if costs.funding_guard and (bar.minute == settle - MINUTE or elapsed):
                 r = exit_trade(t, bar.o, pol)
                 if r is None:
                     x = execution(bar.o, pos.direction, pol, False)
                     r = dict(exit=x, reason="FUNDING_GUARD", gain=net_return(pos.entry, x, pos.direction, pol.fee, pos.funding))
                 close(name, pos, r, None, bar.minute); continue
-            if not costs.funding_guard and bar.minute % (costs.funding_hours * 3600000) == 0 and bar.minute > pos.opened:
-                pos.funding += pos.direction * costs.funding_rate * bar.o; t["funding"] = pos.funding
             r = exit_trade(t, bar.o, pol)
             if r is None:
                 worst, best = (bar.l, bar.h) if pos.direction == 1 else (bar.h, bar.l)
@@ -192,9 +201,10 @@ def simulate(bars, pocs, specs=PORTFOLIOS, costs=Costs(), horizon_ms=7 * DAY):
         cross_low=min(bar.l,prev.c) if prev is not None and bar.minute==prev.minute+MINUTE else bar.l
         cross_high=max(bar.h,prev.c) if prev is not None and bar.minute==prev.minute+MINUTE else bar.h
         i, j = bisect_left(active, (cross_low, -1)), bisect_right(active, (cross_high, 1 << 62))
-        life["touched"] += j - i
-        for key in active[i:j]: del info[key]
-        del active[i:j]
+        if bar.volume>0:
+            life["touched"] += j - i
+            for key in active[i:j]: del info[key]
+            del active[i:j]
         while arrival and arrival[0][1] < bar.minute - horizon_ms:
             key = arrival.popleft()
             if key in info:
@@ -204,7 +214,7 @@ def simulate(bars, pocs, specs=PORTFOLIOS, costs=Costs(), horizon_ms=7 * DAY):
         fill_at = bar.minute + MINUTE
         for spec in specs:
             name = spec.name
-            if name in positions or name in pending:
+            if name in positions or name in pending or bar.volume==0:
                 continue
             # Production: no entry within 2 min of settlement; +1 bar because fills are at bar opens.
             if next_settlement(fill_at, costs.funding_hours) - fill_at < 3 * MINUTE:

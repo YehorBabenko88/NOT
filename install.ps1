@@ -12,6 +12,7 @@ param(
  [switch]$NoStart
 )
 $ErrorActionPreference="Stop"
+if(($TelegramChatId -and !$TelegramUserId) -or ($TelegramUserId -and !$TelegramChatId)){throw "Both Telegram IDs are required or omit both."}
 $root=Join-Path $env:ProgramFiles "NOTPaper"
 $data=Join-Path $env:ProgramData "NOTPaper"
 function Check { if ($LASTEXITCODE -ne 0) { throw "External command failed: $LASTEXITCODE" } }
@@ -22,7 +23,7 @@ New-Item -ItemType Directory -Force $root,$data | Out-Null
 # Restrict executable code to administrators and SYSTEM; service identity can read/execute only.
 & icacls.exe $root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX'; Check
 & icacls.exe $data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M'; Check
-foreach($f in @("not_core.py","not_service.py","telegram_ui.py","schema.sql","requirements.txt","service_host.cs","market_transport.py","orderbook.py","storage_health.py","experiment_engine.py","research_report.py","live_probe.py")){Copy-Item (Join-Path $PSScriptRoot $f) $root -Force}
+foreach($f in @("not_core.py","not_service.py","telegram_ui.py","schema.sql","requirements.txt","service_host.cs","market_transport.py","orderbook.py","storage_health.py","experiment_engine.py","research_report.py","live_probe.py","report_store.py","preflight.py")){Copy-Item (Join-Path $PSScriptRoot $f) $root -Force}
 & $Python -m venv (Join-Path $root ".venv"); Check
 & (Join-Path $root ".venv\Scripts\python.exe") -m pip install -r (Join-Path $root "requirements.txt"); Check
 $csc=Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -57,6 +58,8 @@ if($TelegramChatId -and $TelegramUserId){
  telegram_token=$token;telegram_chat_id=$TelegramChatId;telegram_user_id=$TelegramUserId
 } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $data "config.json")
 }
+# Verify dependencies, configuration and dedicated DB access before SCM registration.
+& (Join-Path $root ".venv\Scripts\python.exe") (Join-Path $root "preflight.py") --config (Join-Path $data "config.json") --init-schema; Check
 New-Service -Name NOTPaper -BinaryPathName ('"'+$root+'\NOTHost.exe"') -DisplayName 'NOTUSDT Paper Trading' -StartupType Manual | Out-Null
 & sc.exe config NOTPaper start= delayed-auto obj= 'NT AUTHORITY\LocalService'; Check
 & sc.exe failure NOTPaper reset= 86400 actions= restart/5000/restart/15000/restart/60000; Check

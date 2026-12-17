@@ -637,6 +637,22 @@ def cleanup(c,cfg,stop=None,batch=20000):
     setting(c,"cleanup",json.dumps(dict(removed,at=t)))
     return removed
 _janitor=False
+_report_worker=False
+def start_reports(cfg,stop):
+    global _report_worker
+    if _report_worker:return
+    _report_worker=True
+    def loop():
+        from report_store import persist,persist_research
+        while not stop.is_set():
+            try:
+                with db(cfg) as c:
+                    persist(c,cfg,now())
+                    persist_research(c,cfg,now())
+            except Exception as e:LOG.warning("report snapshot failed: %s",safe(e,cfg))
+            if stop.wait(600):break
+    threading.Thread(target=loop,daemon=True,name="reports").start()
+
 def repair_history(c,cfg,stop,limit=5):
     """Retry tracked historical windows without reconnect or network I/O in a transaction.
     Do not overwrite any previously stored candle: the operation only fills holes."""
@@ -756,6 +772,7 @@ def run(stop):
                 gap(c,"startup/reconnect",policy)
                 system_health(c,cfg)
                 start_janitor(cfg,stop)
+                start_reports(cfg,stop)
                 if cfg.get("telegram_token"):
                     from telegram_ui import start_once
                     start_once(cfg,stop)

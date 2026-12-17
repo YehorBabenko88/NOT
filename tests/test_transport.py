@@ -76,8 +76,10 @@ class TransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg=Path(tmp)/"config.json"
             cfg.write_text(json.dumps({"dsn":"test","fee":".00055","slip":".0002","notional":"100","ws":"wss://stream.bybit.com/v5/public/linear"}))
-            with patch("not_service.CFG",cfg),patch("not_service.db",return_value=c),patch("not_service.backfill"),patch("not_service.refresh"),patch("not_service.gap") as gap,patch("not_service.system_health"),patch("not_service.prepare_recovery"),patch("not_service.Engine",return_value=eng),patch("not_service.BoundedReceiver",side_effect=[r1,r2]) as connect:
-                run(stop)
+            with patch("not_service.CFG",cfg),patch("not_service.db",return_value=c),patch("not_service.backfill"),patch("not_service.refresh"),patch("not_service.gap") as gap,patch("not_service.system_health"),patch("not_service.start_janitor"),patch("not_service.start_reports"),patch("not_service.prepare_recovery"),patch("not_service.Engine",return_value=eng),patch("not_service.BoundedReceiver",side_effect=[r1,r2]) as connect:
+                timer=threading.Timer(8,stop.set);timer.start()
+                try:run(stop)
+                finally:timer.cancel()
             self.assertEqual(connect.call_count,2)
             self.assertTrue(any(x.args[1]=="stream/database failure" for x in gap.call_args_list))
             eng.tick.assert_called_once()
