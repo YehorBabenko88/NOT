@@ -306,3 +306,14 @@ class DBTests(unittest.TestCase):
             self.assertEqual(repair_history(self.c,{},threading.Event()),1)
         self.assertEqual(self.c.execute("SELECT c FROM candles ORDER BY start_ms").fetchall(),[{"c":1},{"c":3}])
         self.assertEqual(self.c.execute("SELECT count(*) n FROM history_gaps").fetchone()["n"],0)
+
+    def test_low_disk_blocks_new_entry_not_management(self):
+        from unittest.mock import patch
+        from collections import namedtuple
+        from psycopg.rows import dict_row
+        from not_service import system_health
+        self.c.row_factory=dict_row
+        usage=namedtuple("Usage","total used free")(10**10,10**10-1,1)
+        with patch("not_service.shutil.disk_usage",return_value=usage):
+            self.assertTrue(system_health(self.c,{})["local_disk_low"])
+        self.assertEqual(self.c.execute("SELECT value FROM settings WHERE key='disk_guard'").fetchone()["value"],"true")

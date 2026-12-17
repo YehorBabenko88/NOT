@@ -76,7 +76,7 @@ class TransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg=Path(tmp)/"config.json"
             cfg.write_text(json.dumps({"dsn":"test","fee":".00055","slip":".0002","notional":"100","ws":"wss://stream.bybit.com/v5/public/linear"}))
-            with patch("not_service.CFG",cfg),patch("not_service.db",return_value=c),patch("not_service.backfill"),patch("not_service.refresh"),patch("not_service.gap") as gap,patch("not_service.Engine",return_value=eng),patch("not_service.websocket.create_connection",side_effect=[ws1,ws2]) as connect:
+            with patch("not_service.CFG",cfg),patch("not_service.db",return_value=c),patch("not_service.backfill"),patch("not_service.refresh"),patch("not_service.gap") as gap,patch("not_service.system_health"),patch("not_service.Engine",return_value=eng),patch("not_service.websocket.create_connection",side_effect=[ws1,ws2]) as connect:
                 run(stop)
             self.assertEqual(connect.call_count,2)
             self.assertTrue(any(x.args[1]=="stream/database failure" for x in gap.call_args_list))
@@ -104,3 +104,14 @@ class TransportTests(unittest.TestCase):
             loop({"telegram_token":"fake","telegram_chat_id":"12","telegram_user_id":"13"},stop)
         self.assertEqual(send.call_count,2)
         self.assertEqual(sum(1 for x in setting.call_args_list if x.args[1:]==("paused","true")),1)
+
+    def test_worker_cannot_mask_market_watchdog(self):
+        import tempfile,threading,os
+        from pathlib import Path
+        from not_service import heartbeat
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{"NOT_STOP":str(Path(tmp)/"stop.flag")}):
+            worker=threading.Thread(target=heartbeat)
+            worker.start();worker.join()
+            self.assertFalse((Path(tmp)/"heartbeat").exists())
+            with patch("not_service._last_beat",0):heartbeat()
+            self.assertTrue((Path(tmp)/"heartbeat").exists())

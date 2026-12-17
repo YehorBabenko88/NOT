@@ -24,6 +24,8 @@ def now(): return time.time_ns()//1000000
 _last_beat=0
 def heartbeat():
     global _last_beat
+    # The watchdog must reflect the market loop, not a healthy maintenance thread.
+    if threading.current_thread() is not threading.main_thread():return
     flag=os.environ.get("NOT_STOP")
     t=time.monotonic()
     if flag and t-_last_beat>=1:
