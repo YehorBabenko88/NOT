@@ -197,12 +197,12 @@ def run(stop):
                 if not c.execute("SELECT pg_try_advisory_lock(924301) AS ok").fetchone()["ok"]:
                     raise RuntimeError("another engine owns database")
                 gap(c,"startup/reconnect",policy)
-                backfill(c,cfg,stop)
-                if stop.is_set():break
-                for tf in (*INTERVALS,"Y"):refresh(c,tf)
                 if cfg.get("telegram_token"):
                     from telegram_ui import start_once
                     start_once(cfg,stop)
+                backfill(c,cfg,stop)
+                if stop.is_set():break
+                for tf in (*INTERVALS,"Y"):refresh(c,tf)
                 ws=websocket.create_connection(cfg["ws"],timeout=5)
                 ws.send(json.dumps({"op":"subscribe","args":["publicTrade.NOTUSDT","tickers.NOTUSDT",*["kline."+tf+".NOTUSDT" for tf in INTERVALS]]}))
                 engine=Engine(c,policy);last=now();last_ping=0;last_trade=now()
@@ -240,6 +240,16 @@ def run(stop):
                 try:ws.close()
                 except Exception:pass
 if __name__=="__main__":
-    logging.basicConfig(level=logging.INFO)
-    try:run(threading.Event())
-    except KeyboardInterrupt:pass
+    from logging.handlers import RotatingFileHandler
+    flag=os.environ.get("NOT_STOP")
+    handlers=[logging.StreamHandler()]
+    if flag:handlers.append(RotatingFileHandler(str(Path(flag).parent/"service.log"),maxBytes=5000000,backupCount=3))
+    logging.basicConfig(level=logging.INFO,handlers=handlers)
+    stop=threading.Event()
+    if flag:
+        def watch():
+            while not stop.wait(.5):
+                if Path(flag).exists():stop.set()
+        threading.Thread(target=watch,daemon=True).start()
+    try:run(stop)
+    except KeyboardInterrupt:stop.set()
