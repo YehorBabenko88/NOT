@@ -66,3 +66,12 @@ ALTER TABLE trades ADD COLUMN IF NOT EXISTS entry_quality text NOT NULL DEFAULT 
 ALTER TABLE poc_research ADD COLUMN IF NOT EXISTS data_quality text NOT NULL DEFAULT 'MATCH_AT_FINALIZATION';
 CREATE INDEX IF NOT EXISTS trades_opened_ms ON trades(opened_ms);
 CREATE INDEX IF NOT EXISTS trades_closed_ms ON trades(closed_ms) WHERE closed_ms IS NOT NULL;
+
+-- Durable diagnostics and reports. Higher timeframes never create trade signals.
+CREATE TABLE IF NOT EXISTS rollup_audit (
+ tf text NOT NULL,start_ms bigint NOT NULL,expected_minutes bigint NOT NULL,observed_minutes bigint NOT NULL,
+ status text NOT NULL,derived jsonb NOT NULL,checked_ms bigint NOT NULL,PRIMARY KEY(tf,start_ms));
+CREATE TABLE IF NOT EXISTS analytics_history (
+ tf text NOT NULL,start_ms bigint NOT NULL,data jsonb NOT NULL,PRIMARY KEY(tf,start_ms));
+CREATE TABLE IF NOT EXISTS report_snapshots (
+ kind text NOT NULL,asof_ms bigint NOT NULL,data jsonb NOT NULL,PRIMARY KEY(kind,asof_ms));

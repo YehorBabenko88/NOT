@@ -211,7 +211,7 @@ class DBTests(unittest.TestCase):
         for i in range(30):
             self.c.execute("INSERT INTO candles VALUES ('5',%s,1,%s,1,%s,1)",(i*300000,200,100 if i<29 else 1))
         refresh(self.c,"5")
-        self.c.execute("INSERT INTO candles VALUES ('5',%s,1,200,1,200,1)",(30*300000,))
+        self.c.execute("INSERT INTO candles VALUES ('5',%s,1,200,1,200,1)",(29*300000,))
         refresh(self.c,"5")
         data=self.c.execute("SELECT data FROM analytics WHERE tf='5'").fetchone()["data"]
         self.assertIn(["SMA","9","UP"],data["price_cross"])
@@ -317,3 +317,45 @@ class DBTests(unittest.TestCase):
         with patch("not_service.shutil.disk_usage",return_value=usage):
             self.assertTrue(system_health(self.c,{})["local_disk_low"])
         self.assertEqual(self.c.execute("SELECT value FROM settings WHERE key='disk_guard'").fetchone()["value"],"true")
+
+    def test_rollup_only_complete_minutes(self):
+        from not_service import audit_rollup,candle
+        from unittest.mock import patch
+        from psycopg.rows import dict_row
+        self.c.row_factory=dict_row
+        candle(self.c,"3",[0,10,14,9,13,6])
+        candle(self.c,"1",[0,10,12,9,11,1])
+        candle(self.c,"1",[60000,11,13,10,12,2])
+        with patch("not_service.now",return_value=180000):
+            self.assertEqual(audit_rollup(self.c,"3",0),"INCOMPLETE")
+            candle(self.c,"1",[120000,12,14,11,13,3])
+            self.assertEqual(audit_rollup(self.c,"3",0),"MATCH")
+            candle(self.c,"3",[0,10,14,9,13,7])
+            self.assertEqual(audit_rollup(self.c,"3",0),"MISMATCH")
+    def test_duplicate_confirmation_and_higher_tf_no_profile(self):
+        from unittest.mock import patch
+        from not_core import MINUTE
+        clock=12*MINUTE
+        with patch("not_service.now",return_value=clock):
+            e=self.engine(None);m=11*MINUTE
+            k={"start":m,"confirm":True,"open":"1","high":"1","low":"1","close":"1","volume":"0"}
+            e.confirm("1",k);first=e.pending[m][1]
+            e.confirm("1",k);self.assertEqual(e.pending[m][1],first)
+            e.confirm("3",dict(k,start=9*MINUTE))
+            self.assertEqual(list(e.pending),[m])
+            self.assertEqual(self.c.execute("SELECT count(*) n FROM profiles").fetchone()["n"],0)
+            e.confirm("1",dict(k,volume="1"))
+            self.assertTrue(e.requires_reconnect)
+    def test_year_missing_month_not_aggregated(self):
+        from not_service import annual,candle
+        from datetime import datetime,timezone
+        from unittest.mock import patch
+        from psycopg.rows import dict_row
+        self.c.row_factory=dict_row
+        ms=lambda y,m:int(datetime(y,m,1,tzinfo=timezone.utc).timestamp()*1000)
+        for m in range(1,12):candle(self.c,"M",[ms(2025,m),1,2,1,2,1])
+        with patch("not_service.now",return_value=ms(2026,1)):
+            annual(self.c)
+            self.assertEqual(self.c.execute("SELECT count(*) n FROM candles WHERE tf='Y'").fetchone()["n"],0)
+            candle(self.c,"M",[ms(2025,12),2,3,1,2,1]);annual(self.c)
+            self.assertEqual(self.c.execute("SELECT v FROM candles WHERE tf='Y'").fetchone()["v"],12)

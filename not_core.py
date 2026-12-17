@@ -27,7 +27,7 @@ def cluster(rows):
     bins = defaultdict(lambda: [ZERO, ZERO])
     for p, q, side in rows:
         p, q = D(p), D(q)
-        if p <= 0 or q <= 0 or side not in ("Buy", "Sell"):
+        if not p.is_finite() or not q.is_finite() or p <= 0 or q <= 0 or side not in ("Buy", "Sell"):
             raise ValueError("Invalid trade")
         bins[p][side == "Sell"] += q
     if not bins:
@@ -49,7 +49,8 @@ def net_return(entry, exit, direction, fee, funding=ZERO):
     return (D(direction)*(exit-entry)-fee*(entry+exit)-funding)/entry
 
 def candidate(price, target, policy=Policy()):
-    if price == target:
+    price,target=D(price),D(target)
+    if not (price.is_finite() and target.is_finite() and price>0 and target>0) or price == target:
         return None
     direction = 1 if target > price else -1
     entry = execution(price,direction,policy,True)

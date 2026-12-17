@@ -124,6 +124,7 @@ def backfill(c,cfg,stop):
     info=rest(cfg,"instruments-info")["list"][0]
     if info["status"]!="Trading": raise RuntimeError("NOTUSDT not trading")
     launch=int(info["launchTime"])
+    setting(c,"launch_ms",launch)
     for tf in INTERVALS:
         heartbeat()
         setting(c,"history_progress",tf)
@@ -139,13 +140,44 @@ def backfill(c,cfg,stop):
     setting(c,"history_progress","complete; gaps tracked separately")
     annual(c)
 def annual(c):
-    # Annual candles derived from confirmed monthly candles, current year excluded.
+    # No annual bar assembled across missing months. First launch year may be partial.
+    current=datetime.fromtimestamp(now()/1000,timezone.utc).year
+    launch=c.execute("SELECT value FROM settings WHERE key='launch_ms'").fetchone()
+    launched=datetime.fromtimestamp(int(launch["value"])/1000,timezone.utc) if launch else None
+    grouped={}
+    for r in c.execute("SELECT start_ms,o,h,l,c,v FROM candles WHERE tf='M' ORDER BY start_ms"):
+        d=datetime.fromtimestamp(r["start_ms"]/1000,timezone.utc)
+        if d.year<current:grouped.setdefault(d.year,[]).append((d.month,r))
     with c.transaction():
-        c.execute("""INSERT INTO candles
-        SELECT 'Y', (extract(epoch from date_trunc('year',to_timestamp(start_ms/1000.0) AT TIME ZONE 'UTC'))*1000)::bigint,
-        (array_agg(o ORDER BY start_ms))[1],max(h),min(l),(array_agg(c ORDER BY start_ms DESC))[1],sum(v)
-        FROM candles WHERE tf='M' AND to_timestamp(start_ms/1000.0)<date_trunc('year',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-        GROUP BY 2 ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v""")
+        valid=[]
+        for year,items in grouped.items():
+            first=launched.month if launched and year==launched.year else 1
+            if [m for m,_ in items]!=list(range(first,13)):continue
+            rows=[r for _,r in items];start=int(datetime(year,1,1,tzinfo=timezone.utc).timestamp()*1000)
+            candle(c,"Y",[start,rows[0]["o"],max(r["h"] for r in rows),min(r["l"] for r in rows),rows[-1]["c"],sum(r["v"] for r in rows)])
+            valid.append(start)
+        c.execute("DELETE FROM candles WHERE tf='Y' AND NOT (start_ms=ANY(%s::bigint[]))",(valid,))
+
+def audit_rollup(c,tf,start):
+    """Compare native closed candle to a complete 1m aggregation. Never invent missing ticks."""
+    if tf not in INTERVALS or tf=="1":return
+    end=next_boundary(tf,start)
+    if end>now():return
+    native=c.execute("SELECT o,h,l,c,v FROM candles WHERE tf=%s AND start_ms=%s",(tf,start)).fetchone()
+    if not native:return
+    # Fixed aligned minutes, unique PK, count + extrema ensure contiguous coverage.
+    row=c.execute("""SELECT count(*) n,min(start_ms) lo_ms,max(start_ms) hi_ms,
+        (SELECT o FROM candles WHERE tf='1' AND start_ms=%s) o,max(h) h,min(l) l,
+        (SELECT c FROM candles WHERE tf='1' AND start_ms=%s) c,sum(v) v
+        FROM candles WHERE tf='1' AND start_ms>=%s AND start_ms<%s AND start_ms%%60000=0""",(start,end-MINUTE,start,end)).fetchone()
+    expected=(end-start)//MINUTE
+    complete=row["n"]==expected and row["lo_ms"]==start and row["hi_ms"]==end-MINUTE
+    data={k:str(row[k]) if row[k] is not None else None for k in ("o","h","l","c","v")}
+    status="INCOMPLETE" if not complete else "MATCH" if all(row[k]==native[k] for k in data) else "MISMATCH"
+    c.execute("""INSERT INTO rollup_audit VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms)
+        DO UPDATE SET expected_minutes=excluded.expected_minutes,observed_minutes=excluded.observed_minutes,status=excluded.status,derived=excluded.derived,checked_ms=excluded.checked_ms""",
+        (tf,start,expected,row["n"],status,Jsonb(data),now()))
+    return status
 def historical_funding(cfg,at):
     # Actual settled rate, exact settlement timestamp. Public mark OHLC open is a proxy, not exact execution.
     rates=rest(cfg,"funding/history",endTime=at,limit=1)["list"]
@@ -173,7 +205,15 @@ def _refresh(c,tf):
     # Avoid loading minute history into Python; EMA/SMA for latest 2000 closed bars is a documented approximation.
     vals=indicators([r["c"] for r in rows[-2000:]])
     data={str(k):[str(x) for x in v] for k,v in vals.items()}
-    old=c.execute("SELECT data FROM analytics WHERE tf=%s",(tf,)).fetchone()
+    old=c.execute("SELECT start_ms,data FROM analytics WHERE tf=%s",(tf,)).fetchone()
+    # Do not silently compute a moving average across missing bars.
+    def following(t):
+        return next_boundary(tf,t) if tf!="Y" else int(datetime(datetime.fromtimestamp(t/1000,timezone.utc).year+1,1,1,tzinfo=timezone.utc).timestamp()*1000)
+    suffix=len(rows)-1
+    while suffix>0 and following(rows[suffix-1]["start_ms"])==rows[suffix]["start_ms"]:suffix-=1
+    vals=indicators([r["c"] for r in rows[max(suffix,len(rows)-2000):]])
+    data={str(k):[str(x) for x in v] for k,v in vals.items()}
+    if old and old["start_ms"]!=rows[-1]["start_ms"] and following(old["start_ms"])!=rows[-1]["start_ms"]:old=None
     crosses=[]
     if old:
         for k,v in data.items():
@@ -192,10 +232,15 @@ def _refresh(c,tf):
                 for j,kind in enumerate(("SMA","EMA")):
                     before=D(old["data"]["close"])-D(prev[n][j]);after=rows[-1]["c"]-D(data[n][j])
                     if before*after<0 or (before!=0 and after==0):price_cross.append([kind,n,"UP" if after>before else "DOWN"])
-    c.execute("INSERT INTO analytics VALUES (%s,%s,%s) ON CONFLICT(tf) DO UPDATE SET start_ms=excluded.start_ms,data=excluded.data",(tf,rows[-1]["start_ms"],Jsonb({"ma":data,"sma_ema_cross":crosses,"period_cross":pairs,"price_cross":price_cross,"close":str(rows[-1]["c"])})))
+    if old and old["start_ms"]==rows[-1]["start_ms"] and old["data"].get("ma")==data and old["data"].get("close")==str(rows[-1]["c"]):
+        crosses=old["data"].get("sma_ema_cross",[]);pairs=old["data"].get("period_cross",[]);price_cross=old["data"].get("price_cross",[])
+    info={"ma":data,"sma_ema_cross":crosses,"period_cross":pairs,"price_cross":price_cross,"close":str(rows[-1]["c"]),
+          "contiguous_bars":len(rows)-suffix,"coverage":"GAPPED_SUFFIX" if suffix else "LOADED_CONTIGUOUS"}
+    c.execute("INSERT INTO analytics VALUES (%s,%s,%s) ON CONFLICT(tf) DO UPDATE SET start_ms=excluded.start_ms,data=excluded.data",(tf,rows[-1]["start_ms"],Jsonb(info)))
+    c.execute("INSERT INTO analytics_history VALUES (%s,%s,%s) ON CONFLICT(tf,start_ms) DO UPDATE SET data=excluded.data",(tf,rows[-1]["start_ms"],Jsonb(info)))
     if tf in ("60","D","W","M","Y"):
         c.execute("DELETE FROM levels WHERE tf=%s",(tf,))
-        levels=untouched_extrema((r["start_ms"],r["h"],r["l"]) for r in rows)
+        levels=untouched_extrema((r["start_ms"],r["h"],r["l"]) for r in rows[suffix:])
         with c.cursor() as cur:
             cur.executemany("INSERT INTO levels VALUES (%s,%s,%s,%s)",[(tf,*r) for r in levels])
         last=rows[-1]
@@ -212,6 +257,7 @@ def record(c,trade,result,ts):
     quality=result.get("quality","SYNTHETIC_STOP" if result["reason"]=="OUTAGE_STOP" else "TICK_MODEL")
     c.execute("UPDATE trades SET closed_ms=%s,exit=%s,reason=%s,gain=%s,funding=%s,unmonitored_ms=NULL,exit_quality=%s,funding_quality=%s WHERE id=%s AND closed_ms IS NULL",
               (ts,result["exit"],result["reason"],result["gain"],trade.get("funding") or 0,quality,trade.get("funding_quality","NONE"),trade["id"]))
+    LOG.info("paper exit id=%s reason=%s quality=%s net=%s",trade["id"],result["reason"],quality,result["gain"])
     return result
 def close(c,trade,price,ts,policy=None,outage=False):
     result=exit_trade(trade,price,frozen(trade),outage)
@@ -412,8 +458,10 @@ class Engine:
         if not self.next_funding or self.next_funding-ts<120000:return
         if c.execute("SELECT 1 FROM settings WHERE key IN ('paused','disk_guard') AND value='true' LIMIT 1").fetchone():return
         short_bound,long_bound=target_bounds(p,self.policy)
-        short=c.execute("SELECT minute,delta_poc FROM profiles WHERE state='OPEN' AND minute+60000<=%s AND delta_poc<=%s ORDER BY delta_poc DESC,minute DESC LIMIT 1",(ts,short_bound)).fetchone()
-        long=c.execute("SELECT minute,delta_poc FROM profiles WHERE state='OPEN' AND minute+60000<=%s AND delta_poc>=%s ORDER BY delta_poc ASC,minute DESC LIMIT 1",(ts,long_bound)).fetchone()
+        # Signals originate ONLY in closed, matched 1m clusters. Higher TFs are context.
+        source=" FROM profiles p JOIN minute_quality q USING(minute) JOIN candles b ON b.tf='1' AND b.start_ms=p.minute WHERE p.state='OPEN' AND q.status='MATCH' AND p.minute+60000<=%s "
+        short=c.execute("SELECT p.minute,p.delta_poc"+source+"AND p.delta_poc<=%s ORDER BY p.delta_poc DESC,p.minute DESC LIMIT 1",(ts,short_bound)).fetchone()
+        long=c.execute("SELECT p.minute,p.delta_poc"+source+"AND p.delta_poc>=%s ORDER BY p.delta_poc ASC,p.minute DESC LIMIT 1",(ts,long_bound)).fetchone()
         for level in sorted((x for x in (short,long) if x),key=lambda x:(abs(x["delta_poc"]-p),-x["minute"])):
             signal=candidate(p,level["delta_poc"],self.policy)
             if not signal:continue
@@ -421,28 +469,45 @@ class Engine:
             context["cluster"]={k:str(v) for k,v in c.execute("SELECT delta,buy,sell,volume_poc FROM profiles WHERE minute=%s",(level["minute"],)).fetchone().items()}
             nearest=c.execute("SELECT tf,kind,price FROM levels ORDER BY abs(price-%s) LIMIT 10",(p,)).fetchall()
             context["nearest_levels"]=[{k:str(v) for k,v in r.items()} for r in nearest]
+            context["signal_timeframe"]="1"
             context["funding_rate"]=str(self.funding_rate) if self.funding_rate is not None else None
             context["book_entry"]=self.book_quote("Buy" if signal["direction"]==1 else "Sell",ts,self.policy.fee,notional=self.policy.notional)
             c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,funding_at,context,entry_quality) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(level["minute"],ts,signal["direction"],signal["entry"],signal["target"],signal["stop"],signal["potential"],self.policy.notional,self.policy.fee,self.policy.slip,self.next_funding,Jsonb(context),"MATCH_AT_ENTRY"))
             c.execute("UPDATE profiles SET state='USED' WHERE minute=%s",(level["minute"],))
+            LOG.info("paper entry tf=1 source=%s dir=%s entry=%s target=%s potential=%s",level["minute"],signal["direction"],signal["entry"],signal["target"],signal["potential"])
             break
     def confirm(self,tf,k):
         if k.get("confirm") is not True:return
         row=ohlcv([k["start"],k["open"],k["high"],k["low"],k["close"],k["volume"]])
         m=row[0]
-        if boundary(tf,m)!=m or next_boundary(tf,m)>now()+5000:raise ValueError("kline start/end not on a closed interval")
+        if tf not in INTERVALS or boundary(tf,m)!=m or next_boundary(tf,m)>now()+5000:raise ValueError("kline start/end not on a closed interval")
+        if tf=="1":
+            prior=self.pending.get(m)
+            verified=self.c.execute("SELECT status FROM minute_quality WHERE minute=%s",(m,)).fetchone()
+            if prior or verified:
+                existing=self.c.execute("SELECT o,h,l,c,v FROM candles WHERE tf='1' AND start_ms=%s",(m,)).fetchone()
+                if existing and [existing[k0] for k0 in ("o","h","l","c","v")]==row[1:]:return
+                self.flag_minute(m)
+                self.c.execute("UPDATE trades SET entry_quality='SOURCE_REVISED' WHERE source_minute=%s",(m,))
+                self.c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
+                self.c.execute("UPDATE poc_research SET data_quality='SOURCE_REVISED' WHERE minute=%s",(m,))
+                self.c.execute("UPDATE minute_quality SET status='CANDLE_REVISED' WHERE minute=%s",(m,))
+                self.invalidate("conflicting confirmed minute");return
         candle(self.c,tf,row)
         self.c.execute("UPDATE history_cursor SET next_ms=%s WHERE tf=%s AND next_ms=%s",(next_boundary(tf,m),tf,m))
         if tf=="1":
             self.pending[m]=(row,now()+3000)
+        elif tf in ("3","5","15","30","60","120","240","360","720","D","W","M"):
+            # Avoid long monthly/day aggregation in the live transaction.
+            if tf not in ("D","W","M"):audit_rollup(self.c,tf,m)
         refresh(self.c,tf)
         if tf=="M":
             annual(self.c)
             refresh(self.c,"Y")
-    def finalize(self):
+    def finalize(self,through_ms=None):
         c=self.c
         for m,(k,due) in sorted(list(self.pending.items())):
-            if now()<due:continue
+            if (now() if through_ms is None else through_ms)<due:continue
             del self.pending[m]
             if m<self.first:continue
             if c.execute("SELECT 1 FROM profiles WHERE minute=%s",(m,)).fetchone():continue
@@ -614,6 +679,10 @@ def start_janitor(cfg,stop,interval=600):
                 if any(removed.values()):LOG.info("cleanup removed %s",removed)
                 with db(cfg) as c:
                     repair_history(c,cfg,stop)
+                    for tf in INTERVALS[1:]:
+                        if stop.is_set():break
+                        r=c.execute("SELECT max(start_ms) AS m FROM candles WHERE tf=%s",(tf,)).fetchone()
+                        if r and r["m"] is not None:audit_rollup(c,tf,r["m"])
             except Exception as e:
                 LOG.warning("cleanup failed: %s",safe(e,cfg))
     threading.Thread(target=loop,daemon=True,name="cleanup").start()
@@ -743,6 +812,7 @@ def run(stop):
                             for k in msg["data"]:engine.confirm(topic.split(".")[1],k)
                         # Do not finalize while older queued frames may still contain trades.
                         if receiver.depth()==0:engine.finalize()
+                        else:engine.finalize(now()-int(max(0,time.monotonic()-received)*1000))
                         if time.monotonic()-report_at>=10:
                             setting(c,"transport",json.dumps({"at":now(),"depth":receiver.depth(),**receiver.stats}))
                             report_at=time.monotonic()
