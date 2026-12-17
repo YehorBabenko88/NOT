@@ -17,7 +17,7 @@ function Wait-Until([scriptblock]$Test,[int]$Seconds=90){
 }
 function Get-NotProcess { Get-CimInstance Win32_Service -Filter "Name='NOTPaper'" }
 try{
- & (Join-Path $repo 'install.ps1') -Psql $psql -PgAdminPassword $admin -Python (Get-Command python.exe).Source -NoStart
+ & (Join-Path $repo 'install.ps1') -Psql $psql -PgAdminPassword $admin -Python (Get-Command python.exe).Source -NoStart -CollectOnly
  $configPath=Join-Path $data "config.json"
  $cfg=Get-Content $configPath -Raw | ConvertFrom-Json
  # Intentionally unreachable localhost endpoint, no real Bybit/Telegram dependency.
@@ -35,7 +35,10 @@ try{
   $v=& $psql -X -w -t -A -U postgres -h 127.0.0.1 -d notpaper -c "SELECT to_regclass('public.trades') IS NOT NULL"
   ($LASTEXITCODE -eq 0) -and (($v | Out-String).Trim() -eq 't')
  }
+ $v=& $psql -X -w -t -A -U postgres -h 127.0.0.1 -d notpaper -c "SELECT value FROM settings WHERE key='paused'"
+ if(($v | Out-String).Trim() -ne 'true'){throw "CollectOnly preflight did not persist pause"}
  Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+ if(!(Test-Path (Join-Path $data "service.log"))){throw "Service log missing"}
  $old=(Get-NotProcess).ProcessId
  if(!$old){throw "Service PID missing"}
  $oldChildren=@(Get-CimInstance Win32_Process | Where-Object ParentProcessId -eq $old | Select-Object -ExpandProperty ProcessId)

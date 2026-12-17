@@ -25,6 +25,7 @@ class TransportTests(unittest.TestCase):
     def test_store_window_tracks_bad_rows_as_gaps(self):
         from not_service import store_window
         c=MagicMock()
+        c.execute.return_value.fetchone.return_value=None
         rows=[["0","1","2","0.5","1","1"],["60000","1","0.1","0.5","1","1"],["120000","bad","2","0.5","1","1"],["999999","1","2","0.5","1","1"]]
         with patch("not_service.now",return_value=1):
             self.assertEqual(store_window(c,"1",0,180000,rows),2)

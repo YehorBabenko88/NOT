@@ -19,7 +19,7 @@ def validate(cfg):
 
 def main():
     a=argparse.ArgumentParser()
-    a.add_argument("--config",required=True);a.add_argument("--init-schema",action="store_true")
+    a.add_argument("--config",required=True);a.add_argument("--init-schema",action="store_true");a.add_argument("--collect-only",action="store_true")
     args=a.parse_args()
     try:
         cfg=json.loads(Path(args.config).read_text(encoding="utf-8-sig"))
@@ -28,6 +28,9 @@ def main():
             if not c.execute("SELECT pg_try_advisory_lock(924301) AS ok").fetchone()["ok"]:raise RuntimeError("service is running")
             if args.init_schema:
                 with c.transaction():c.execute((ROOT/"schema.sql").read_text())
+            if args.collect_only:
+                from not_service import setting
+                setting(c,"paused","true")
             for table in ("candles","ticks","profiles","trades","minute_quality","report_snapshots","analytics_history"):
                 if not c.execute("SELECT to_regclass(%s) IS NOT NULL AS ok",(table,)).fetchone()["ok"]:raise RuntimeError("schema missing")
         print("NOT_PREFLIGHT_PASS")

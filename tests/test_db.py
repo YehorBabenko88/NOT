@@ -403,3 +403,14 @@ class DBTests(unittest.TestCase):
             self.assertLess(r["gain"],D("-.03"))
             self.assertEqual(r["exit_quality"],"TICK_MODEL")
             self.assertEqual(self.c.execute("SELECT state FROM profiles WHERE minute=%s",(r["source_minute"],)).fetchone()["state"],"USED")
+
+    def test_rest_revision_quarantines_previous_matched_poc(self):
+        from psycopg.rows import dict_row
+        from not_service import candle
+        self.c.row_factory=dict_row
+        candle(self.c,"1",[0,10,12,9,10,5])
+        self.c.execute("INSERT INTO minute_quality(minute,status) VALUES (0,'MATCH')")
+        self.c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (0,12,12,2,3,1,'OPEN')")
+        candle(self.c,"1",[0,10,12,9,10,6])
+        self.assertEqual(self.c.execute("SELECT status FROM minute_quality").fetchone()["status"],"CANDLE_REVISED")
+        self.assertEqual(self.c.execute("SELECT state FROM profiles").fetchone()["state"],"UNKNOWN")

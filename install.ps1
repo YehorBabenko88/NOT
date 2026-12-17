@@ -9,7 +9,8 @@ param(
  [string]$TelegramUserId="",
  [switch]$ReuseExisting,
  [Security.SecureString]$PgAdminPassword,
- [switch]$NoStart
+ [switch]$NoStart,
+ [switch]$CollectOnly
 )
 $ErrorActionPreference="Stop"
 if(($TelegramChatId -and !$TelegramUserId) -or ($TelegramUserId -and !$TelegramChatId)){throw "Both Telegram IDs are required or omit both."}
@@ -59,7 +60,9 @@ if($TelegramChatId -and $TelegramUserId){
 } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $data "config.json")
 }
 # Verify dependencies, configuration and dedicated DB access before SCM registration.
-& (Join-Path $root ".venv\Scripts\python.exe") (Join-Path $root "preflight.py") --config (Join-Path $data "config.json") --init-schema; Check
+$preArgs=@("--config",(Join-Path $data "config.json"),"--init-schema")
+if($CollectOnly){$preArgs+="--collect-only"}
+& (Join-Path $root ".venv\Scripts\python.exe") (Join-Path $root "preflight.py") @preArgs; Check
 New-Service -Name NOTPaper -BinaryPathName ('"'+$root+'\NOTHost.exe"') -DisplayName 'NOTUSDT Paper Trading' -StartupType Manual | Out-Null
 & sc.exe config NOTPaper start= delayed-auto obj= 'NT AUTHORITY\LocalService'; Check
 & sc.exe failure NOTPaper reset= 86400 actions= restart/5000/restart/15000/restart/60000; Check

@@ -82,18 +82,37 @@ def db(cfg): return psycopg.connect(cfg["dsn"],row_factory=dict_row,autocommit=T
 def setting(c,k,v):
     c.execute("INSERT INTO settings VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,str(v)))
 def candle(c,tf,row):
-    c.execute("INSERT INTO candles VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",(tf,*ohlcv(row)))
+    row=ohlcv(row)
+    if tf=="1":
+        # A later REST revision cannot leave an earlier cluster MATCH-qualified.
+        # Only previously matched minutes require the extra audit query.
+        q=c.execute("""SELECT b.o,b.h,b.l,b.c,b.v FROM candles b
+                       JOIN minute_quality q ON q.minute=b.start_ms
+                       WHERE b.tf='1' AND b.start_ms=%s AND q.status='MATCH'""",(row[0],)).fetchone()
+        if q and [q[k] for k in ("o","h","l","c","v")]!=row[1:]:
+            m=row[0]
+            c.execute("UPDATE minute_quality SET status='CANDLE_REVISED',detail='REST or candle revision after MATCH' WHERE minute=%s",(m,))
+            c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
+            c.execute("UPDATE poc_research SET data_quality='SOURCE_REVISED' WHERE minute=%s",(m,))
+            c.execute("UPDATE trades SET entry_quality='SOURCE_REVISED' WHERE source_minute=%s",(m,))
+            c.execute("UPDATE trades SET entry_quality='ENTRY_MINUTE_MISMATCH' WHERE opened_ms>=%s AND opened_ms<%s AND entry_quality<>'SOURCE_REVISED'",(m,m+MINUTE))
+            c.execute("UPDATE trades SET exit_quality='TICK_DATA_MISMATCH' WHERE closed_ms>=%s AND closed_ms<%s AND exit_quality='TICK_MODEL'",(m,m+MINUTE))
+            LOG.warning("minute source revised m=%s",m)
+    c.execute("INSERT INTO candles VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",(tf,*row))
 def store_window(c,tf,pos,upper,rows):
     expected=set()
     t=pos
     while t<upper:
         expected.add(t);t=next_boundary(tf,t)
-    actual={}
+    actual={};conflicts=set()
     for row in rows:
         # A malformed or inconsistent row is not stored; it stays a tracked gap and is revisited.
         try:row=ohlcv(row)
         except ValueError:continue
-        if row[0] in expected:actual[row[0]]=row
+        if row[0] in expected:
+            if row[0] in actual and actual[row[0]]!=row:conflicts.add(row[0])
+            actual[row[0]]=row
+    for m in conflicts:actual.pop(m,None)
     for row in actual.values():candle(c,tf,row)
     missing=len(expected-actual.keys())
     if missing:
@@ -201,7 +220,10 @@ def refresh(c,tf):
     with c.transaction():_refresh(c,tf)
 def _refresh(c,tf):
     rows=c.execute("SELECT start_ms,h,l,c FROM candles WHERE tf=%s ORDER BY start_ms",(tf,)).fetchall() if tf in ("60","D","W","M","Y") else list(reversed(c.execute("SELECT start_ms,h,l,c FROM candles WHERE tf=%s ORDER BY start_ms DESC LIMIT 2000",(tf,)).fetchall()))
-    if not rows:return
+    if not rows:
+        c.execute("DELETE FROM analytics WHERE tf=%s",(tf,))
+        c.execute("DELETE FROM levels WHERE tf=%s",(tf,))
+        return
     # Avoid loading minute history into Python; EMA/SMA for latest 2000 closed bars is a documented approximation.
     vals=indicators([r["c"] for r in rows[-2000:]])
     data={str(k):[str(x) for x in v] for k,v in vals.items()}
@@ -497,6 +519,9 @@ class Engine:
         self.c.execute("UPDATE history_cursor SET next_ms=%s WHERE tf=%s AND next_ms=%s",(next_boundary(tf,m),tf,m))
         if tf=="1":
             self.pending[m]=(row,now()+3000)
+            for higher in INTERVALS[1:10]:
+                higher_start=boundary(higher,m)
+                if next_boundary(higher,higher_start)==m+MINUTE:audit_rollup(self.c,higher,higher_start)
         elif tf in ("3","5","15","30","60","120","240","360","720","D","W","M"):
             # Avoid long monthly/day aggregation in the live transaction.
             if tf not in ("D","W","M"):audit_rollup(self.c,tf,m)
@@ -774,7 +799,6 @@ def run(stop):
                 gap(c,"startup/reconnect",policy)
                 system_health(c,cfg)
                 start_janitor(cfg,stop)
-                start_reports(cfg,stop)
                 if cfg.get("telegram_token"):
                     from telegram_ui import start_once
                     start_once(cfg,stop)
@@ -783,6 +807,7 @@ def run(stop):
                 backfill(c,cfg,stop)
                 if stop.is_set():break
                 for tf in (*INTERVALS,"Y"):refresh(c,tf)
+                start_reports(cfg,stop)
                 topics=["publicTrade.NOTUSDT","tickers.NOTUSDT",*["kline."+tf+".NOTUSDT" for tf in INTERVALS]]
                 if cfg.get("book_diagnostics",True):topics.append("orderbook.50.NOTUSDT")
                 receiver=BoundedReceiver(lambda:websocket.create_connection(cfg["ws"],timeout=2),topics,maxsize=int(cfg.get("receiver_queue_frames",20000)),cancel=stop)
