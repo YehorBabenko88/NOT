@@ -120,6 +120,8 @@ class BoundedReceiver:
     def get(self, timeout=0.5):
         if self.overflow:
             raise Overload(f"receiver queue full ({self.queue.maxsize} frames)")
+        if self.error is not None:raise ConnectionError(f"receiver stopped: {type(self.error).__name__}") from self.error
+        if self.cancel.is_set():raise Cancelled("receiver cancelled")
         try:
             return self.queue.get(timeout=timeout)
         except queue.Empty:

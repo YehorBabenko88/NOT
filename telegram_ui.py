@@ -106,7 +106,7 @@ def loop(cfg,stop):
                                 rows=c.execute("SELECT entry_quality,exit_quality,funding_quality,count(*) n,coalesce(sum(gain*notional),0) pnl FROM trades WHERE closed_ms IS NOT NULL GROUP BY 1,2,3 ORDER BY 1,2,3").fetchall()
                                 response="Достоверность модели (не реальные исполнения)\n"+"\n".join(f"{r['entry_quality']} / {r['exit_quality']} / {r['funding_quality']}: {r['n']} | {r['pnl']:.4f} USDT" for r in rows)
                             elif cmd in ("Сервис","/health"):
-                                rows=c.execute("SELECT key,value FROM settings WHERE key IN ('status','history_progress','history_repair','system_health','disk_guard','cleanup') ORDER BY key").fetchall()
+                                rows=c.execute("SELECT key,value FROM settings WHERE key IN ('status','history_progress','history_repair','system_health','disk_guard','cleanup','transport','orderbook','partition_cleanup') ORDER BY key").fetchall()
                                 cp=c.execute("SELECT ts,price FROM market_checkpoint").fetchone()
                                 response="NOT • служба\n"+"\n".join(f"{r['key']}: {r['value']}" for r in rows)
                                 if cp:response+=f"\nПоследний принятый тик: {datetime.fromtimestamp(cp['ts']/1000,timezone.utc):%d.%m %H:%M:%S} UTC"

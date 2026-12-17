@@ -48,7 +48,12 @@ class OrderBook:
         self.u = self.seq = self.ts = self.cts = None
         self.synced = False
 
-    def apply(self, msg, received_ms=None):
+    def apply(self,msg,received_ms=None):
+        try:return self._apply(msg,received_ms)
+        except (ValueError,TypeError,KeyError,ArithmeticError):
+            self.reset()
+            raise
+    def _apply(self, msg, received_ms=None):
         """Apply one websocket message. Returns exchange-to-local latency (ms) if known."""
         kind = msg.get("type"); data = msg.get("data")
         if kind not in ("snapshot", "delta") or not isinstance(data, dict):
@@ -71,7 +76,7 @@ class OrderBook:
             if u <= self.u or (self.strict_u and u != self.u + 1):
                 raise OutOfSync(f"update id {u} after {self.u}")
             self.stats["deltas"] += 1
-        if self.synced and kind == "delta":
+        if self.synced and kind == "delta" and u!=1:
             if seq is not None and self.seq is not None and seq < self.seq:
                 raise OutOfSync("cross sequence decreased")
             if cts is not None and self.cts is not None and cts < self.cts:
@@ -128,6 +133,7 @@ class OrderBook:
         if not self.synced or not self.bids or not self.asks:
             raise OutOfSync("book not synced or one-sided")
         age = self.age_ms(now_ms)
+        if age<0:raise Stale("book is newer than execution event")
         if age > max_age_ms:
             raise Stale(f"book age {age} ms > {max_age_ms} ms")
         return age

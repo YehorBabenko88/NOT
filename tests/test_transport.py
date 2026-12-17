@@ -57,32 +57,32 @@ class TransportTests(unittest.TestCase):
         self.assertFalse(authorized({},12,13))
 
     def test_socket_dispatch_and_recovery(self):
-        import json,tempfile,threading,websocket
+        import json,tempfile,threading,websocket,time
         from pathlib import Path
         from not_service import run
         stop=threading.Event()
         c=MagicMock()
         c.__enter__.return_value=c
         c.execute.return_value.fetchone.return_value={"ok":True}
-        ws1=MagicMock()
-        ws1.recv.side_effect=websocket.WebSocketConnectionClosedException("test disconnect")
-        ws2=MagicMock()
+        r1=MagicMock();r1.start.return_value=r1
+        r1.get.side_effect=ConnectionError("test disconnect")
+        r2=MagicMock();r2.start.return_value=r2
+        r2.overflow=False;r2.error=None;r2.depth.return_value=0;r2.stats={}
         def receive():
-            stop.set()
-            return json.dumps({"topic":"publicTrade.NOTUSDT","data":[{"i":"trade","T":1,"p":"1","v":"1","S":"Buy"}]})
-        ws2.recv.side_effect=receive
-        eng=MagicMock()
-        eng.requires_reconnect=False
+            return (time.monotonic(),{"topic":"publicTrade.NOTUSDT","data":[{"i":"trade","T":1,"p":"1","v":"1","S":"Buy"}]})
+        r2.get.side_effect=receive
+        eng=MagicMock();eng.requires_reconnect=False
+        eng.tick.side_effect=lambda t:stop.set()
         with tempfile.TemporaryDirectory() as tmp:
             cfg=Path(tmp)/"config.json"
             cfg.write_text(json.dumps({"dsn":"test","fee":".00055","slip":".0002","notional":"100","ws":"wss://stream.bybit.com/v5/public/linear"}))
-            with patch("not_service.CFG",cfg),patch("not_service.db",return_value=c),patch("not_service.backfill"),patch("not_service.refresh"),patch("not_service.gap") as gap,patch("not_service.system_health"),patch("not_service.Engine",return_value=eng),patch("not_service.websocket.create_connection",side_effect=[ws1,ws2]) as connect:
+            with patch("not_service.CFG",cfg),patch("not_service.db",return_value=c),patch("not_service.backfill"),patch("not_service.refresh"),patch("not_service.gap") as gap,patch("not_service.system_health"),patch("not_service.prepare_recovery"),patch("not_service.Engine",return_value=eng),patch("not_service.BoundedReceiver",side_effect=[r1,r2]) as connect:
                 run(stop)
             self.assertEqual(connect.call_count,2)
             self.assertTrue(any(x.args[1]=="stream/database failure" for x in gap.call_args_list))
             eng.tick.assert_called_once()
-            self.assertIn("publicTrade.NOTUSDT",ws2.send.call_args_list[0].args[0])
-            self.assertTrue(ws1.close.called and ws2.close.called)
+            self.assertIn("publicTrade.NOTUSDT",connect.call_args_list[0].args[1])
+            self.assertTrue(r1.close.called and r2.close.called)
     def test_telegram_pause_only_authorized(self):
         import threading
         from telegram_ui import loop

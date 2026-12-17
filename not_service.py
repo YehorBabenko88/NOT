@@ -7,6 +7,9 @@ from collections import deque
 import requests
 import websocket
 import psycopg
+from concurrent.futures import TimeoutError as FutureTimeout
+from market_transport import BoundedReceiver,RestWorker,Cancelled
+from orderbook import OrderBook,fill_quote,fill_qty,OutOfSync,Stale,InsufficientDepth
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from not_core import Policy, cluster, candidate, exit_trade, execution, net_return, settle_outage, replay_interval, cluster_features, indicators, untouched_extrema, target_bounds, MINUTE
@@ -59,6 +62,7 @@ def ohlcv(row):
 def rest(cfg,path,**params):
     params.update(category="linear",symbol="NOTUSDT")
     for attempt in range(5):
+        if cfg.get("_cancel") is not None and cfg["_cancel"].is_set():raise Cancelled("REST cancelled")
         heartbeat()
         try:
             r=requests.get(cfg["rest"]+"/v5/market/"+path,params=params,timeout=(5,15))
@@ -70,7 +74,10 @@ def rest(cfg,path,**params):
             return result
         except (requests.RequestException,RuntimeError,ValueError,KeyError,TypeError):
             if attempt==4: raise
-            time.sleep(2**attempt)
+            cancel=cfg.get("_cancel")
+            if cancel is not None:
+                if cancel.wait(2**attempt):raise Cancelled("REST retry cancelled")
+            else:time.sleep(2**attempt)
 def db(cfg): return psycopg.connect(cfg["dsn"],row_factory=dict_row,autocommit=True,options="-c statement_timeout=60000 -c lock_timeout=15000",keepalives_idle=30,keepalives_interval=10,keepalives_count=3)
 def setting(c,k,v):
     c.execute("INSERT INTO settings VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,str(v)))
@@ -252,12 +259,33 @@ class Engine:
         self.segment_start=self.first;self.cvd=D(0)
         # klines(start,end) -> validated exchange 1m rows; catch_up(tf) -> REST fill from the history cursor.
         self.klines=klines;self.catch_up=catch_up;self.funding_lookup=funding_lookup
+        self.book=OrderBook();self.book_enabled=False;self.book_report_at=0
     def invalidate(self,reason):
         LOG.warning("market data invalidated: %s",reason)
         gap(self.c,reason,self.policy)
         self.good.clear();self.pending.clear();self.first=boundary("1",now())+MINUTE
         self.last=None;self.watermark=0;self.requires_reconnect=True
         self.segment_start=self.first;self.cvd=D(0)
+    def orderbook(self,msg):
+        if not self.book_enabled:return
+        try:
+            self.book.apply(msg)
+            if now()-self.book_report_at>=10000:
+                self.book_report_at=now()
+                setting(self.c,"orderbook",json.dumps({"at":self.book.ts,"spread_bps":str(self.book.spread_bps()),"imbalance":str(self.book.imbalance()),"synced":self.book.synced}))
+        except (ValueError,TypeError,KeyError,ArithmeticError):
+            self.book.reset()
+            # A broken book cannot authorize a fill; primary fixed-cost model is unchanged.
+            setting(self.c,"orderbook",json.dumps({"synced":False,"at":now()}))
+    def book_quote(self,side,ts,fee,notional=None,qty=None):
+        if not self.book_enabled:return {"status":"DISABLED"}
+        if self.book.ts is None or self.book.ts>ts or now()-self.book.ts>1500:
+            return {"status":"UNAVAILABLE_OR_STALE"}
+        try:
+            quote=fill_quote(self.book,side,notional,fee,now_ms=ts) if qty is None else fill_qty(self.book,side,qty,fee,now_ms=ts)
+            return dict(status="DEPTH_PROXY",**{k:str(v) for k,v in quote.items()},spread_bps=str(self.book.spread_bps()))
+        except (OutOfSync,Stale,InsufficientDepth,ValueError,ArithmeticError) as e:
+            return {"status":type(e).__name__}
     def ticker(self,data):
         """Bybit tickers snapshot/delta. Implausible values are ignored, not trusted."""
         t=now()
@@ -309,9 +337,17 @@ class Engine:
             close(self.c,trade,trade["stop"],ts,None,True);return
         if ts>=funding_at:
             trade=self.apply_funding(trade,p)
-        if close(self.c,trade,p,ts):return
-        if ts>=funding_at-MINUTE:
-            close_at(self.c,trade,p,ts,"FUNDING_GUARD")
+        result=close(self.c,trade,p,ts)
+        if not result and ts>=funding_at-MINUTE:
+            result=close_at(self.c,trade,p,ts,"FUNDING_GUARD")
+        if result and self.book_enabled:
+            entry=(trade.get("context") or {}).get("book_entry",{})
+            if entry.get("status")=="DEPTH_PROXY":
+                q=self.book_quote("Sell" if trade["direction"]==1 else "Buy",ts,trade["fee"],qty=D(entry["qty"]))
+                if q.get("status")=="DEPTH_PROXY":
+                    x=D(q["quote"]);e=D(entry["quote"])
+                    q["round_trip_net_proxy"]=str((D(trade["direction"])*(x-e)-D(entry["fee"])-D(q["fee"])-D(entry["qty"])*(trade.get("funding") or 0))/e)
+                self.c.execute("UPDATE trades SET context=context||%s WHERE id=%s",(Jsonb({"book_exit":q}),trade["id"]))
     def flag_minute(self,m):
         self.c.execute("UPDATE trades SET entry_quality='ENTRY_MINUTE_MISMATCH' WHERE opened_ms>=%s AND opened_ms<%s AND entry_quality<>'SOURCE_REVISED'",(m,m+MINUTE))
         self.c.execute("UPDATE trades SET exit_quality='TICK_DATA_MISMATCH' WHERE closed_ms>=%s AND closed_ms<%s AND exit_quality='TICK_MODEL'",(m,m+MINUTE))
@@ -386,6 +422,7 @@ class Engine:
             nearest=c.execute("SELECT tf,kind,price FROM levels ORDER BY abs(price-%s) LIMIT 10",(p,)).fetchall()
             context["nearest_levels"]=[{k:str(v) for k,v in r.items()} for r in nearest]
             context["funding_rate"]=str(self.funding_rate) if self.funding_rate is not None else None
+            context["book_entry"]=self.book_quote("Buy" if signal["direction"]==1 else "Sell",ts,self.policy.fee,notional=self.policy.notional)
             c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,funding_at,context,entry_quality) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(level["minute"],ts,signal["direction"],signal["entry"],signal["target"],signal["stop"],signal["potential"],self.policy.notional,self.policy.fee,self.policy.slip,self.next_funding,Jsonb(context),"MATCH_AT_ENTRY"))
             c.execute("UPDATE profiles SET state='USED' WHERE minute=%s",(level["minute"],))
             break
@@ -581,13 +618,47 @@ def safe(e,cfg):
         if cfg.get(key) and len(str(cfg[key]))>=8:text=text.replace(str(cfg[key]),"***")
     if "password" in text.lower():text=type(e).__name__
     return text
+def await_rest(worker,receiver,stop,fn,*args):
+    """Wait outside SQL transactions. Socket receive/ping continue; overflow or
+    receiver death aborts the recovery. A delayed frame is never treated as fresh."""
+    future=worker.submit(fn,*args)
+    while True:
+        heartbeat()
+        if stop.is_set():future.cancel();raise Cancelled("service stopping")
+        if receiver.overflow or receiver.error is not None:
+            future.cancel();raise RuntimeError("market receiver failed during REST")
+        try:return future.result(timeout=.25)
+        except FutureTimeout:continue
+
+def prepare_recovery(c,engine,msg,cfg,worker,receiver,stop):
+    # Pre-fetch immutable replay/funding inputs before the market transaction.
+    # The advisory lock makes this the only position writer.
+    if not msg.get("topic","").startswith("publicTrade."):return
+    trade=c.execute("SELECT * FROM trades WHERE closed_ms IS NULL").fetchone()
+    if not trade:return
+    times=[]
+    for t in msg.get("data",[]):
+        try:times.append(int(t["T"]))
+        except (KeyError,TypeError,ValueError):continue
+    if not times:return
+    first=times[0]
+    since=trade["unmonitored_ms"]
+    if since is not None and boundary("1",first)-boundary("1",since)<=REPLAY_LIMIT:
+        rows=await_rest(worker,receiver,stop,minute_klines,cfg,boundary("1",since),first)
+        engine.klines=lambda a,b:rows if (a,b)==(boundary("1",since),first) else (_ for _ in ()).throw(RuntimeError("replay cache boundary changed"))
+    at=trade.get("funding_at")
+    if at and max(times)>=at:
+        rate=await_rest(worker,receiver,stop,historical_funding,cfg,at)
+        engine.funding_lookup=lambda t:rate if t==at else (_ for _ in ()).throw(RuntimeError("funding cache boundary changed"))
+
 def run(stop):
     cfg=json.loads(CFG.read_text(encoding="utf-8-sig"))
     policy=Policy(fee=D(cfg["fee"]),slip=D(cfg["slip"]),notional=D(cfg["notional"]))
+    cfg["_cancel"]=stop
     delay=1
     while not stop.is_set():
         heartbeat()
-        ws=None
+        receiver=None;worker=None
         try:
             with db(cfg) as c:
                 if not c.execute("SELECT pg_try_advisory_lock(924301) AS ok").fetchone()["ok"]:
@@ -604,23 +675,31 @@ def run(stop):
                 backfill(c,cfg,stop)
                 if stop.is_set():break
                 for tf in (*INTERVALS,"Y"):refresh(c,tf)
-                ws=websocket.create_connection(cfg["ws"],timeout=5)
-                ws.send(json.dumps({"op":"subscribe","args":["publicTrade.NOTUSDT","tickers.NOTUSDT",*["kline."+tf+".NOTUSDT" for tf in INTERVALS]]}))
-                engine=Engine(c,policy,klines=lambda a,b:minute_klines(cfg,a,b),
-                              catch_up=lambda tf:backfill_tf(c,cfg,tf,stop),funding_lookup=lambda at:historical_funding(cfg,at))
-                last=now();last_ping=0;last_trade=now()
+                topics=["publicTrade.NOTUSDT","tickers.NOTUSDT",*["kline."+tf+".NOTUSDT" for tf in INTERVALS]]
+                if cfg.get("book_diagnostics",True):topics.append("orderbook.50.NOTUSDT")
+                receiver=BoundedReceiver(lambda:websocket.create_connection(cfg["ws"],timeout=2),topics,maxsize=int(cfg.get("receiver_queue_frames",20000)),cancel=stop).start()
+                worker=RestWorker(maxsize=8,cancel=stop)
+                def no_live_rest(*args):raise RuntimeError("missing prefetched recovery input")
+                engine=Engine(c,policy,klines=no_live_rest,funding_lookup=no_live_rest)
+                engine.book_enabled=bool(cfg.get("book_diagnostics",True))
+                last_trade=time.monotonic();catchup_done=False;report_at=0
                 setting(c,"status","WARMUP")
                 connected_at=time.monotonic()
                 while not stop.is_set():
                     heartbeat()
-                    if now()-last_ping>15000:ws.send(json.dumps({"op":"ping"}));last_ping=now()
-                    try: msg=json.loads(ws.recv())
-                    except websocket.WebSocketTimeoutException:msg={}
-                    if not isinstance(msg,dict):raise ValueError("unexpected stream frame")
-                    if msg:last=now()
+                    item=receiver.get(timeout=.25)
+                    received,msg=item if item else (time.monotonic(),{})
                     if msg.get("success") is False:raise RuntimeError("subscription rejected")
-                    if now()-last>30000 or now()-last_trade>90000:raise RuntimeError("stale market stream")
+                    if time.monotonic()-received>20 or time.monotonic()-last_trade>90:raise RuntimeError("stale market stream or receiver backlog")
                     topic=msg.get("topic","")
+                    engine.klines=no_live_rest;engine.funding_lookup=no_live_rest
+                    prepare_recovery(c,engine,msg,cfg,worker,receiver,stop)
+                    if not catchup_done and len(engine.good)==policy.warmup-1 and any(now()>=due for _,due in engine.pending.values()):
+                        # Last REST catch-up before READY, outside the live frame transaction.
+                        backfill_tf(c,cfg,"1",stop)
+                        catchup_done=True
+                    if time.monotonic()-received>20 or receiver.overflow or receiver.error is not None:
+                        raise RuntimeError("receiver lost freshness during recovery")
                     with c.transaction():
                         if topic.startswith("publicTrade."):
                             for t in msg["data"]:
@@ -634,17 +713,25 @@ def run(stop):
                                     if ts is not None and not -2**63<=ts<2**63:ts=None
                                     engine.reject(str(ident)[:128] if ident is not None else None,ts,"malformed public trade")
                                 if engine.requires_reconnect:break
-                            last_trade=now()
+                            last_trade=time.monotonic()
+                        elif topic.startswith("orderbook."):
+                            engine.orderbook(msg)
                         elif topic.startswith("tickers."):
                             if isinstance(msg.get("data"),dict):engine.ticker(msg["data"])
                         elif topic.startswith("kline."):
                             for k in msg["data"]:engine.confirm(topic.split(".")[1],k)
-                        engine.finalize()
+                        # Do not finalize while older queued frames may still contain trades.
+                        if receiver.depth()==0:engine.finalize()
+                        if time.monotonic()-report_at>=10:
+                            setting(c,"transport",json.dumps({"at":now(),"depth":receiver.depth(),**receiver.stats}))
+                            report_at=time.monotonic()
                     if engine.requires_reconnect:
                         raise RuntimeError("market integrity recovery")
                     if len(engine.good)>=policy.warmup and time.monotonic()-connected_at>=600:delay=1
                 gap(c,"service stop",policy)
         except Exception as e:
+            if receiver:receiver.close();receiver=None
+            if worker:worker.close();worker=None
             LOG.error("engine recovery: %s",safe(e,cfg))
             # Do not log DSNs or tokens. Mark an open simulation unmonitored in a fresh transaction.
             try:
@@ -654,9 +741,8 @@ def run(stop):
             import random
             stop.wait(delay+random.uniform(0,min(delay*.2,5)));delay=min(60,delay*2)
         finally:
-            if ws:
-                try:ws.close()
-                except Exception:pass
+            if receiver:receiver.close()
+            if worker:worker.close()
 if __name__=="__main__":
     from logging.handlers import RotatingFileHandler
     flag=os.environ.get("NOT_STOP")
