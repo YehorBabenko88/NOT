@@ -78,3 +78,12 @@ class DBTests(unittest.TestCase):
         self.assertEqual(r["reason"],"OUTAGE_STOP")
         self.assertLess(r["gain"],0)
         self.assertIsNotNone(r["closed_ms"])
+
+    def test_stats(self):
+        from psycopg.rows import dict_row
+        from telegram_ui import stats
+        self.c.row_factory=dict_row
+        self.c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (0,102,102,1,1,0,'USED')")
+        self.c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,closed_ms,exit,reason,gain) VALUES (0,1,1,100,102,97,.018,100,.00055,.0002,60001,102,'TARGET',.018889)")
+        self.assertIn("Чистый PnL: 1.8889 USDT",stats(self.c))
+        self.assertIn("Сделок: 0",stats(self.c,70000))

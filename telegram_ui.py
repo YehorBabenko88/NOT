@@ -1,5 +1,6 @@
 """Allowlisted private Telegram chat; no shell, order, credential or remote service commands."""
 import threading,time
+from datetime import datetime,timezone
 import requests
 from decimal import Decimal
 from not_service import db,setting
@@ -11,10 +12,39 @@ def start_once(cfg,stop):
     threading.Thread(target=loop,args=(cfg,stop),daemon=True,name="telegram").start()
 def authorized(message,chat,user):
     return (message.get("chat",{}).get("id")==chat and message.get("chat",{}).get("type")=="private" and message.get("from",{}).get("id")==user)
+def stats(c,since=0):
+    """Fixed-notional USDT drawdown, not percentage of undefined account equity."""
+    r=c.execute("""WITH closed AS (
+        SELECT *,gain*notional AS pnl, direction*(exit-entry)*notional/entry AS gross,
+        fee*(entry+exit)*notional/entry AS commissions
+        FROM trades WHERE closed_ms IS NOT NULL AND closed_ms>=%s),
+        equity AS (SELECT sum(pnl) OVER(ORDER BY closed_ms,id) AS eq,closed_ms,id FROM closed),
+        peaks AS (SELECT eq,greatest(0,max(eq) OVER(ORDER BY closed_ms,id)) AS peak FROM equity)
+        SELECT count(*) n,count(*) FILTER(WHERE gain>0) wins,count(*) FILTER(WHERE gain<0) losses,
+        count(*) FILTER(WHERE gain=0) flat,
+        coalesce(sum(pnl),0) pnl,coalesce(sum(gross),0) gross,coalesce(sum(commissions),0) fees,
+        coalesce(sum(funding*notional/entry),0) funding,
+        coalesce(sum(pnl) FILTER(WHERE pnl>0),0) profit,
+        coalesce(-sum(pnl) FILTER(WHERE pnl<0),0) loss,
+        count(*) FILTER(WHERE direction=1) longs,count(*) FILTER(WHERE direction=-1) shorts,
+        count(*) FILTER(WHERE reason='TARGET') targets,count(*) FILTER(WHERE reason='STOP') stops,
+        count(*) FILTER(WHERE reason='OUTAGE_STOP') outages,count(*) FILTER(WHERE reason='FUNDING_GUARD') guards,
+        coalesce(avg((closed_ms-opened_ms)/60000.0),0) minutes,
+        coalesce(avg(gain)*100,0) avg_pct,coalesce((SELECT max(peak-eq) FROM peaks),0) dd
+        FROM closed""",(since,)).fetchone()
+    pf=f"{r['profit']/r['loss']:.3f}" if r["loss"] else "N/A"
+    return (f"NOTUSDT • PAPER\nСделок: {r['n']} (LONG {r['longs']} / SHORT {r['shorts']})\n"
+            f"Плюс / минус / ноль: {r['wins']} / {r['losses']} / {r['flat']}\n"
+            f"Win rate: {100*r['wins']/max(1,r['n']):.2f}%\n"
+            f"Валовой PnL: {r['gross']:.4f} USDT\nКомиссии: {r['fees']:.4f} USDT\n"
+            f"Учтённый funding: {r['funding']:.4f} USDT\nЧистый PnL: {r['pnl']:.4f} USDT\n"
+            f"Средняя сделка: {r['avg_pct']:.3f}% / {r['minutes']:.1f} мин\n"
+            f"Profit factor: {pf}\nМакс. просадка: {r['dd']:.4f} USDT\n"
+            f"TP: {r['targets']} | SL: {r['stops']} | Аварийный SL: {r['outages']} | Funding guard: {r['guards']}")
 def loop(cfg,stop):
     base="https://api.telegram.org/bot"+cfg["telegram_token"]+"/"
     chat=int(cfg["telegram_chat_id"]); user=int(cfg["telegram_user_id"])
-    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Статус"}],[{"text":"Пауза"},{"text":"Продолжить"}],[{"text":"Уровни"},{"text":"Сделка"}]],"resize_keyboard":True}
+    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
     def call(method,**data):
         r=requests.post(base+method,json=data,timeout=(5,35));r.raise_for_status()
         j=r.json()
@@ -38,15 +68,22 @@ def loop(cfg,stop):
                                 setting(c,"paused","true");response="Новые входы запрещены. Открытая сделка сопровождается."
                             elif cmd in ("Продолжить","/resume"):
                                 setting(c,"paused","false");response="Новые входы разрешены только после проверки готовности."
-                            elif cmd in ("Статистика","/stats"):
-                                r=c.execute("""SELECT count(*) n,count(*) FILTER(WHERE gain>0) wins,count(*) FILTER(WHERE gain<=0) losses,
-                                coalesce(sum(gain*notional),0) pnl,count(*) FILTER(WHERE reason='OUTAGE_STOP') outages,
-                                count(*) FILTER(WHERE reason='FUNDING_GUARD') guards,
-                                coalesce(sum(gain*notional) FILTER(WHERE gain>0),0) profit,
-                                coalesce(-sum(gain*notional) FILTER(WHERE gain<0),0) loss
-                                FROM trades WHERE closed_ms IS NOT NULL""").fetchone()
-                                response=f"Paper NOTUSDT\nСделок: {r['n']}\nПлюс/минус: {r['wins']}/{r['losses']}\nWin rate: {100*r['wins']/max(1,r['n']):.2f}%\nPnL: {r['pnl']:.4f} USDT\nProfit factor: {r['profit']/r['loss']:.3f}" if r["loss"] else f"Paper NOTUSDT\nСделок: {r['n']}\nПлюс/минус: {r['wins']}/{r['losses']}\nPnL: {r['pnl']:.4f} USDT\nProfit factor: N/A"
-                                response+=f"\nАварийных SL: {r['outages']}\nFunding guard: {r['guards']}"
+                            elif cmd in ("Статистика","/stats","Сегодня","7 дней","30 дней"):
+                                ts=int(time.time()*1000)
+                                since={"Сегодня":ts//86400000*86400000,"7 дней":ts-7*86400000,"30 дней":ts-30*86400000}.get(cmd,0)
+                                response=stats(c,since)
+                            elif cmd in ("История","/history"):
+                                rows=c.execute("SELECT id,direction,entry,exit,reason,gain,closed_ms FROM trades WHERE closed_ms IS NOT NULL ORDER BY closed_ms DESC,id DESC LIMIT 10").fetchall()
+                                response="Последние 10 сделок (UTC)\n"+"\n".join(f"#{r['id']} {'LONG' if r['direction']==1 else 'SHORT'} {r['entry']} → {r['exit']} {100*r['gain']:.3f}% {r['reason']} {datetime.fromtimestamp(r['closed_ms']/1000,timezone.utc):%d.%m %H:%M}" for r in rows) if rows else "Нет закрытых сделок"
+                            elif cmd in ("Индикаторы","/ma"):
+                                rows=c.execute("SELECT tf,data FROM analytics WHERE tf IN ('1','5','15','60','D','M','Y') ORDER BY tf").fetchall()
+                                response="SMA/EMA (закрытые свечи)\n"+"\n".join(r["tf"]+": "+", ".join(n+"="+v[0][:12]+"/"+v[1][:12] for n,v in r["data"].get("ma",{}).items())+"; crosses="+str(r["data"].get("period_cross",[])) for r in rows)
+                                response=response[:3800]
+                            elif cmd in ("Качество данных","/quality"):
+                                g=c.execute("SELECT count(*) n FROM gaps").fetchone()["n"]
+                                h=c.execute("SELECT tf,sum(missing_count) n FROM history_gaps GROUP BY tf ORDER BY tf").fetchall()
+                                q=c.execute("SELECT state,count(*) n FROM profiles GROUP BY state ORDER BY state").fetchall()
+                                response="Событий восстановления: "+str(g)+"\nИсторические пропуски: "+str(h)+"\nPOC: "+str(q)
                             elif cmd in ("Сделка","/trade"):
                                 r=c.execute("SELECT direction,entry,target,stop,potential FROM trades WHERE closed_ms IS NULL").fetchone()
                                 response=str(r) if r else "Нет открытой сделки"
