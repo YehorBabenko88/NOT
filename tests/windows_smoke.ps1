@@ -55,6 +55,17 @@ try{
  & (Join-Path $repo 'install.ps1') -Psql $psql -Python (Get-Command python.exe).Source -ReuseExisting -NoStart
  Start-Service NOTPaper
  Wait-Until {(Get-Service NOTPaper).Status -eq "Running"}
+ if(!(Test-Path (Join-Path $root "diagnostics\probe.py"))){throw "diagnostics not installed"}
+ # Full removal: backup, database, role, configuration.
+ $backup=Join-Path $env:RUNNER_TEMP "notpaper-backup"
+ & (Join-Path $repo 'uninstall.ps1') -RemoveData -Psql $psql -PgAdminPassword $admin -ConfirmText DELETE -BackupDir $backup
+ if(Get-Service NOTPaper -ErrorAction SilentlyContinue){throw "Service still present"}
+ if(Test-Path $data){throw "ProgramData not removed"}
+ if(!(Get-ChildItem $backup -Filter *.dump)){throw "Backup missing"}
+ $env:PGPASSWORD='root'
+ $v=& $psql -X -w -t -A -U postgres -h 127.0.0.1 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='notpaper'"
+ if(($v | Out-String).Trim() -ne '0'){throw "Database not dropped"}
+ Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
  Write-Host "WINDOWS_SCM_SMOKE_PASS"
 }finally{
  Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue

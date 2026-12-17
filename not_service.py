@@ -238,8 +238,6 @@ def _refresh(c,tf):
         c.execute("DELETE FROM levels WHERE tf=%s",(tf,))
         return
     # Avoid loading minute history into Python; EMA/SMA for latest 2000 closed bars is a documented approximation.
-    vals=indicators([r["c"] for r in rows[-2000:]])
-    data={str(k):[str(x) for x in v] for k,v in vals.items()}
     old=c.execute("SELECT start_ms,data FROM analytics WHERE tf=%s",(tf,)).fetchone()
     # Do not silently compute a moving average across missing bars.
     def following(t):
@@ -588,7 +586,8 @@ class Engine:
                     feat["atr14_simple"]=str(sum(ranges,D(0))/14)
                 delta=profile["buy"]-profile["sell"];self.cvd+=delta
                 c.execute("INSERT INTO minute_features VALUES (%s,%s,%s,%s,%s) ON CONFLICT(minute) DO NOTHING",(m,Jsonb(feat),delta,self.cvd,self.segment_start))
-                context={r["tf"]:r["data"] for r in c.execute("SELECT tf,data FROM analytics")}
+                # Reference, not a copy: analytics_history keeps the data under (tf,start_ms).
+                context={"analytics_asof":{r["tf"]:r["start_ms"] for r in c.execute("SELECT tf,start_ms FROM analytics")}}
                 if target!=close_ and profile["delta_at_poc"]!=0:
                     touched=state=="TOUCHED"
                     c.execute("""INSERT INTO poc_research(minute,target,reference_close,signed_delta,volume,features,first_touch_ms,touch_quality,max_toward,last_observed_ms,initial_context)
@@ -616,7 +615,8 @@ class Engine:
                 if self.catch_up:self.catch_up("1")
                 reconcile_profiles(c,m)
             setting(c,"status","READY" if len(self.good)==self.policy.warmup else "WARMUP")
-RETENTION={"tick_retention_hours":24,"cluster_retention_days":7,"profile_retention_days":7,"gap_retention_days":90}
+RETENTION={"tick_retention_hours":24,"cluster_retention_days":7,"profile_retention_days":7,"gap_retention_days":90,
+           "fast_analytics_retention_days":90,"audit_retention_days":90,"hourly_snapshot_days":30}
 def system_health(c,cfg):
     # Local service volume only; PostgreSQL may live on a different physical volume.
     location=CFG.parent if CFG.parent.exists() else ROOT
@@ -646,6 +646,23 @@ def cleanup(c,cfg,stop=None,batch=20000):
           ("gaps","DELETE FROM gaps WHERE ctid IN (SELECT ctid FROM gaps WHERE ts<%s LIMIT %s)",
            t-int(max(7,r["gap_retention_days"])*DAY)))
     removed={}
+    # Diagnostics that grow every minute. Kept: candles, minute_features, poc_research,
+    # minute_quality (entry trigger reads it), slow-timeframe analytics and every trade.
+    extra=(("analytics_history","DELETE FROM analytics_history WHERE (tf,start_ms) IN (SELECT tf,start_ms FROM analytics_history WHERE tf IN ('1','3','5','15','30') AND start_ms<%s LIMIT %s)",
+            t-int(max(30,r["fast_analytics_retention_days"])*DAY)),
+           ("rollup_audit","DELETE FROM rollup_audit WHERE (tf,start_ms) IN (SELECT tf,start_ms FROM rollup_audit WHERE tf IN ('3','5','15','30','60','120','240','360','720') AND start_ms<%s LIMIT %s)",
+            t-int(max(30,r["audit_retention_days"])*DAY)),
+           # Old hourly snapshots thin out to the last one of each UTC day; nothing newer is touched.
+           ("report_snapshots","""DELETE FROM report_snapshots WHERE (kind,asof_ms) IN (SELECT kind,asof_ms FROM report_snapshots r WHERE asof_ms<%s
+              AND EXISTS (SELECT 1 FROM report_snapshots e WHERE e.kind=r.kind AND e.asof_ms/86400000=r.asof_ms/86400000 AND e.asof_ms>r.asof_ms) LIMIT %s)""",
+            t-int(max(7,r["hourly_snapshot_days"])*DAY)))
+    for name,sql,before in extra:
+        n=0
+        while not (stop and stop.is_set()):
+            k=c.execute(sql,(before,batch)).rowcount;n+=k
+            if k<batch:break
+            time.sleep(.05)
+        removed[name]=n
     # Audit rejection history is bounded independently of raw ticks.
     c.execute("DELETE FROM rejected_ticks WHERE received_ms<%s",(t-90*DAY,))
     # Seven-day research horizon; censor rather than count as a failed touch.
@@ -751,6 +768,45 @@ def safe(e,cfg):
     text=re.sub(r"(?i)(postgres(?:ql)?://)[^\s/]+@",r"\1***@",text)
     if "password" in text.lower():text=type(e).__name__
     return text[:400]
+def clock_check(cfg,timeout=5):
+    """One unretried request: local clock vs Bybit server time (RTT midpoint).
+    Trades are accepted only within -5 s/+30 s of the local clock, so skew matters."""
+    if not cfg.get("rest"):return None
+    try:
+        t0=time.time_ns()//1000000
+        r=requests.get(cfg["rest"]+"/v5/market/time",timeout=(timeout,timeout));r.raise_for_status()
+        t1=time.time_ns()//1000000
+        res=r.json()["result"];server=int(res["timeNano"])//1000000 if res.get("timeNano") else int(res["timeSecond"])*1000
+        data={"at":t1,"skew_ms":(t0+t1)//2-server,"rtt_ms":t1-t0}
+    except Exception as e:
+        data={"at":time.time_ns()//1000000,"error":type(e).__name__}
+    if abs(data.get("skew_ms",0))>2000:
+        LOG.error("local clock differs from Bybit by %s ms; enable Windows time synchronisation",data["skew_ms"])
+    return data
+class Redact(logging.Filter):
+    """Last line of defence: no bot token or DSN password reaches a log file."""
+    def __init__(self,cfg=None):
+        super().__init__();self.secrets=[str(v) for k,v in (cfg or {}).items() if k in ("telegram_token","dsn") and v and len(str(v))>=8]
+        m=re.search(r"password=(\S+)",str((cfg or {}).get("dsn","")))
+        if m:self.secrets.append(m.group(1))
+    def filter(self,record):
+        text=record.getMessage();clean=text
+        for s in self.secrets:clean=clean.replace(s,"***")
+        clean=re.sub(r"(?i)(bot)[0-9]{5,}:[A-Za-z0-9_-]{20,}",r"\1***",clean)
+        clean=re.sub(r"(?i)(postgres(?:ql)?://)[^\s/]+@",r"\1***@",clean)
+        clean=re.sub(r"(?i)(password=)\S+",r"\1***",clean)
+        if clean!=text:record.msg=clean;record.args=()
+        return True
+def setup_logging(flag=None,cfg=None):
+    from logging.handlers import RotatingFileHandler
+    handlers=[logging.StreamHandler()]
+    if flag:handlers.append(RotatingFileHandler(str(Path(flag).parent/"service.log"),maxBytes=5000000,backupCount=5,encoding="utf-8"))
+    fmt=logging.Formatter("%(asctime)s.%(msecs)03dZ %(levelname)s %(threadName)s %(message)s","%Y-%m-%d %H:%M:%S")
+    fmt.converter=time.gmtime
+    for h in handlers:h.setFormatter(fmt);h.addFilter(Redact(cfg))
+    logging.basicConfig(level=logging.INFO,handlers=handlers,force=True)
+    # Third-party request logs may contain full URLs (the Telegram URL carries the token).
+    for name in ("urllib3","requests","websocket"):logging.getLogger(name).setLevel(logging.WARNING)
 def await_rest(worker,receiver,stop,fn,*args):
     """Wait outside SQL transactions. Socket receive/ping continue; overflow or
     receiver death aborts the recovery. A delayed frame is never treated as fresh."""
@@ -822,6 +878,8 @@ def run(stop):
                 backfill(c,cfg,stop)
                 if stop.is_set():break
                 for tf in (*INTERVALS,"Y"):refresh(c,tf)
+                clock=clock_check(cfg)
+                if clock:setting(c,"clock",json.dumps(clock))
                 start_reports(cfg,stop)
                 topics=["publicTrade.NOTUSDT","tickers.NOTUSDT",*["kline."+tf+".NOTUSDT" for tf in INTERVALS]]
                 if cfg.get("book_diagnostics",True):topics.append("orderbook.50.NOTUSDT")
@@ -900,11 +958,11 @@ def run(stop):
             if receiver:receiver.close()
             if worker:worker.close()
 if __name__=="__main__":
-    from logging.handlers import RotatingFileHandler
     flag=os.environ.get("NOT_STOP")
-    handlers=[logging.StreamHandler()]
-    if flag:handlers.append(RotatingFileHandler(str(Path(flag).parent/"service.log"),maxBytes=5000000,backupCount=3))
-    logging.basicConfig(level=logging.INFO,handlers=handlers)
+    try:_cfg=json.loads(CFG.read_text(encoding="utf-8-sig"))
+    except Exception:_cfg=None
+    setup_logging(flag,_cfg)
+    LOG.info("service start pid=%s",os.getpid())
     stop=threading.Event()
     if flag:
         def watch():

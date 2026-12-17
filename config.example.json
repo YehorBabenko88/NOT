@@ -16,5 +16,9 @@
   "receiver_queue_frames": 20000,
   "min_local_disk_gb": 1,
   "shadow_funding_hours": 8,
-  "shadow_funding_rate": "0"
+  "shadow_funding_rate": "0",
+  "telegram_notify": true,
+  "fast_analytics_retention_days": "90",
+  "audit_retention_days": "90",
+  "hourly_snapshot_days": "30"
 }

@@ -25,6 +25,9 @@ New-Item -ItemType Directory -Force $root,$data | Out-Null
 & icacls.exe $root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX'; Check
 & icacls.exe $data /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M'; Check
 foreach($f in @("not_core.py","not_service.py","telegram_ui.py","schema.sql","requirements.txt","service_host.cs","market_transport.py","orderbook.py","storage_health.py","experiment_engine.py","research_report.py","live_probe.py","report_store.py","preflight.py")){Copy-Item (Join-Path $PSScriptRoot $f) $root -Force}
+# live_probe.py imports diagnostics/probe.py (read-only qualification tool).
+New-Item -ItemType Directory -Force (Join-Path $root "diagnostics") | Out-Null
+Copy-Item (Join-Path $PSScriptRoot "diagnostics\probe.py") (Join-Path $root "diagnostics") -Force
 & $Python -m venv (Join-Path $root ".venv"); Check
 & (Join-Path $root ".venv\Scripts\python.exe") -m pip install -r (Join-Path $root "requirements.txt"); Check
 $csc=Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"

@@ -240,7 +240,7 @@ class DBTests(unittest.TestCase):
         self.c.execute("INSERT INTO gaps(ts,reason) VALUES (1,'old'),(%s,'new')",(t,))
         with patch("not_service.now",return_value=t):
             removed=cleanup(self.c,{},batch=7)
-        self.assertEqual(removed,{"ticks":50,"clusters":4,"profiles":2,"gaps":1})
+        self.assertEqual({k:removed[k] for k in ("ticks","clusters","profiles","gaps")},{"ticks":50,"clusters":4,"profiles":2,"gaps":1})
         self.assertEqual(self.c.execute("SELECT count(*) n FROM ticks").fetchone()["n"],1)
         self.assertEqual([r["minute"] for r in self.c.execute("SELECT minute FROM profiles ORDER BY minute")],[0,180000,240000,t-day])
         self.assertEqual([r["minute"] for r in self.c.execute("SELECT minute FROM clusters ORDER BY minute")],[0,t-day])
