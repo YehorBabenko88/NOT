@@ -61,3 +61,8 @@ CREATE INDEX IF NOT EXISTS poc_research_active ON poc_research(target) WHERE fir
 CREATE TABLE IF NOT EXISTS minute_features (
  minute bigint PRIMARY KEY, data jsonb NOT NULL, delta numeric NOT NULL, cvd_segment numeric NOT NULL, segment_start bigint NOT NULL);
 CREATE INDEX IF NOT EXISTS minute_features_segment ON minute_features(segment_start,minute);
+
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS entry_quality text NOT NULL DEFAULT 'LEGACY';
+ALTER TABLE poc_research ADD COLUMN IF NOT EXISTS data_quality text NOT NULL DEFAULT 'MATCH_AT_FINALIZATION';
+CREATE INDEX IF NOT EXISTS trades_opened_ms ON trades(opened_ms);
+CREATE INDEX IF NOT EXISTS trades_closed_ms ON trades(closed_ms) WHERE closed_ms IS NOT NULL;

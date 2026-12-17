@@ -82,4 +82,9 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(r["positive_poc"],"1")
         self.assertEqual(r["negative_poc"],"2")
         self.assertEqual(r["trade_count"],3)
+    def test_zero_volume_guard_cannot_fill(self):
+        p=Policy();t=candidate(D(100),D(102),p);t["funding_at"]=2*MINUTE
+        rows=[(MINUTE,D(100),D(100),D(100),D(100),D(0)),(2*MINUTE,D(100),D(101),D(99),D(100),D(1))]
+        result=replay_interval(t,rows,p,MINUTE,3*MINUTE)
+        self.assertEqual((result["reason"],result["ts"]),("FUNDING_GUARD",2*MINUTE))
 if __name__=="__main__":unittest.main()

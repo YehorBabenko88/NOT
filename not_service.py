@@ -139,7 +139,7 @@ def annual(c):
         GROUP BY 2 ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v""")
 def historical_funding(cfg,at):
     # Actual settled rate, exact settlement timestamp. Public mark OHLC open is a proxy, not exact execution.
-    rates=rest(cfg,"funding/history",startTime=at,endTime=at,limit=1)["list"]
+    rates=rest(cfg,"funding/history",endTime=at,limit=1)["list"]
     exact=[finite(r["fundingRate"]) for r in rates if int(r["fundingRateTimestamp"])==at]
     bars=rest(cfg,"mark-price-kline",interval="1",start=boundary("1",at),end=boundary("1",at)+MINUTE-1,limit=1)["list"]
     marks=[finite(r[1]) for r in bars if int(r[0])==boundary("1",at)]
@@ -275,32 +275,35 @@ class Engine:
         if self.klines and cur-first<=REPLAY_LIMIT:
             rows=self.klines(first,ts)
             if [r[0] for r in rows if r[0]<=cur]==list(range(first,cur+MINUTE,MINUTE)):
-                result=replay_interval(trade,[r[:5] for r in rows if r[0]<=cur],pol,since,ts)
+                result=replay_interval(trade,[r for r in rows if r[0]<=cur],pol,since,ts)
                 if result is None:
                     c.execute("UPDATE trades SET unmonitored_ms=NULL WHERE id=%s",(trade["id"],))
                     LOG.info("open paper position survived unmonitored interval")
                     return False
-                record(c,trade,result,min(max(result["ts"],since),ts))
+                settled_at=min(max(result["ts"],since),ts)
+                if trade.get("funding_at") and settled_at>=trade["funding_at"]:
+                    trade=self.apply_funding(trade,result["exit"])
+                    result["gain"]=net_return(trade["entry"],result["exit"],trade["direction"],pol.fee,trade.get("funding",D(0)))
+                record(c,trade,result,settled_at)
                 return True
         record(c,trade,exit_trade(trade,trade["stop"],pol,True),ts)
         return True
+    def apply_funding(self,trade,price):
+        at=trade["funding_at"]
+        if self.funding_lookup is None:
+            if self.funding_rate is None:raise RuntimeError("funding not available")
+            return dict(trade,funding=trade["direction"]*self.funding_rate*price,funding_quality="TICK_ESTIMATE")
+        rate,mark=self.funding_lookup(at)
+        amount=trade["direction"]*rate*mark
+        self.c.execute("INSERT INTO funding_audit VALUES (%s,%s,%s,%s,'HISTORICAL_RATE_MARK_OPEN') ON CONFLICT DO NOTHING",(trade["id"],at,rate,mark))
+        return dict(trade,funding=amount,funding_quality="HISTORICAL_RATE_MARK_PROXY")
     def manage(self,trade,p,ts):
         if trade["unmonitored_ms"] is not None and self.settle(trade,ts):return
         funding_at=trade["funding_at"]
         if not funding_at:
             close(self.c,trade,trade["stop"],ts,None,True);return
         if ts>=funding_at:
-            # No trade arrived inside the guard minute: the settlement was not avoided.
-            if self.funding_lookup is None:
-                # Legacy injected/test engine, never qualify this as exact funding.
-                if self.funding_rate is None:
-                    close(self.c,trade,trade["stop"],ts,None,True);return
-                trade=dict(trade,funding=trade["direction"]*self.funding_rate*p,funding_quality="TICK_ESTIMATE")
-            else:
-                rate,mark=self.funding_lookup(funding_at)
-                amount=trade["direction"]*rate*mark
-                self.c.execute("INSERT INTO funding_audit VALUES (%s,%s,%s,%s,'HISTORICAL_RATE_MARK_OPEN') ON CONFLICT DO NOTHING",(trade["id"],funding_at,rate,mark))
-                trade=dict(trade,funding=amount,funding_quality="HISTORICAL_RATE_MARK_PROXY")
+            trade=self.apply_funding(trade,p)
         if close(self.c,trade,p,ts):return
         if ts>=funding_at-MINUTE:
             close_at(self.c,trade,p,ts,"FUNDING_GUARD")
@@ -310,10 +313,11 @@ class Engine:
     def tick(self,t):
         c=self.c
         try:
-            ident=str(t["i"]);ts=int(t["T"]);p=finite(t["p"]);q=finite(t["v"]);side=t["S"]
+            ident=t["i"];ts=int(t["T"]);p=finite(t["p"]);q=finite(t["v"]);side=t["S"]
         except (KeyError,TypeError,ValueError,ArithmeticError) as e:
             raise ValueError("Malformed trade") from e
-        if not (ident and p>0 and q>0 and side in ("Buy","Sell")):raise ValueError("Malformed trade")
+        if not (isinstance(ident,(str,int)) and not isinstance(ident,bool) and str(ident) and len(str(ident))<=128 and p>0 and q>0 and side in ("Buy","Sell") and t.get("s","NOTUSDT")=="NOTUSDT"):raise ValueError("Malformed trade")
+        ident=str(ident)
         m=boundary("1",ts)
         if now()-ts>30000 or ts-now()>5000 or ts<self.watermark or (self.last is not None and abs(p/self.last-1)>MAX_JUMP):
             if c.execute("SELECT 1 FROM ticks WHERE id=%s",(ident,)).fetchone():return
@@ -323,6 +327,9 @@ class Engine:
         if ts<self.watermark:
             # A finalized profile was built without this trade. A traded (USED) profile keeps its state.
             c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
+            c.execute("UPDATE trades SET entry_quality='SOURCE_REVISED' WHERE source_minute=%s",(m,))
+            c.execute("UPDATE poc_research SET data_quality='SOURCE_REVISED' WHERE minute=%s",(m,))
+            c.execute("UPDATE minute_quality SET status='LATE_TICK',detail='late public trade after finalization' WHERE minute=%s",(m,))
             older=m<boundary("1",self.watermark)
             self.reject(ident,ts,"late tick after observed market decision")
             if older:
@@ -370,14 +377,14 @@ class Engine:
             nearest=c.execute("SELECT tf,kind,price FROM levels ORDER BY abs(price-%s) LIMIT 10",(p,)).fetchall()
             context["nearest_levels"]=[{k:str(v) for k,v in r.items()} for r in nearest]
             context["funding_rate"]=str(self.funding_rate) if self.funding_rate is not None else None
-            c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,funding_at,context) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(level["minute"],ts,signal["direction"],signal["entry"],signal["target"],signal["stop"],signal["potential"],self.policy.notional,self.policy.fee,self.policy.slip,self.next_funding,Jsonb(context)))
+            c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,funding_at,context,entry_quality) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(level["minute"],ts,signal["direction"],signal["entry"],signal["target"],signal["stop"],signal["potential"],self.policy.notional,self.policy.fee,self.policy.slip,self.next_funding,Jsonb(context),"MATCH_AT_ENTRY"))
             c.execute("UPDATE profiles SET state='USED' WHERE minute=%s",(level["minute"],))
             break
     def confirm(self,tf,k):
-        if not k.get("confirm"):return
+        if k.get("confirm") is not True:return
         row=ohlcv([k["start"],k["open"],k["high"],k["low"],k["close"],k["volume"]])
         m=row[0]
-        if boundary(tf,m)!=m:raise ValueError("kline start not on interval boundary")
+        if boundary(tf,m)!=m or next_boundary(tf,m)>now()+5000:raise ValueError("kline start/end not on a closed interval")
         candle(self.c,tf,row)
         self.c.execute("UPDATE history_cursor SET next_ms=%s WHERE tf=%s AND next_ms=%s",(next_boundary(tf,m),tf,m))
         if tf=="1":
@@ -407,6 +414,7 @@ class Engine:
             elif (not profile or profile["buy"]+profile["sell"]!=volume or
                 min(profile["bins"])!=low or max(profile["bins"])!=high):
                 # Volume agreement is necessary but not a proof of tick completeness.
+                c.execute("UPDATE trades SET entry_quality='ENTRY_MINUTE_MISMATCH' WHERE opened_ms>=%s AND opened_ms<%s AND entry_quality<>'SOURCE_REVISED'",(m,m+MINUTE))
                 self.invalidate("minute volume or price range mismatch");return
             else:
                 target=profile["delta_poc"]

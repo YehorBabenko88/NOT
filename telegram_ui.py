@@ -32,8 +32,8 @@ def stats(c,since=0):
         count(*) FILTER(WHERE reason='OUTAGE_STOP') outages,count(*) FILTER(WHERE reason='FUNDING_GUARD') guards,
         count(*) FILTER(WHERE exit_quality IN ('BOUNDARY_AMBIGUOUS','SYNTHETIC_STOP','OHLC_BOTH')) uncertain,
         count(*) FILTER(WHERE exit_quality='LEGACY') legacy,
-        count(*) FILTER(WHERE exit_quality='TICK_MODEL') tick_n,
-        coalesce(sum(pnl) FILTER(WHERE exit_quality='TICK_MODEL' AND funding_quality='NONE'),0) tick_pnl,
+        count(*) FILTER(WHERE exit_quality='TICK_MODEL' AND entry_quality='MATCH_AT_ENTRY') tick_n,
+        coalesce(sum(pnl) FILTER(WHERE exit_quality='TICK_MODEL' AND entry_quality='MATCH_AT_ENTRY' AND funding_quality='NONE'),0) tick_pnl,
         coalesce(avg((closed_ms-opened_ms)/60000.0),0) minutes,
         coalesce(avg(gain)*100,0) avg_pct,coalesce((SELECT max(peak-eq) FROM peaks),0) dd
         FROM closed""",(since,)).fetchone()
@@ -90,11 +90,11 @@ def loop(cfg,stop):
                                   count(*) FILTER(WHERE first_touch_ms IS NOT NULL AND first_touch_ms-minute-60000<=h*60000) hits,
                                   count(*) FILTER(WHERE first_touch_ms IS NOT NULL OR coalesce(censored_ms,last_observed_ms,minute+60000)>=minute+60000+h*60000) eligible
                                   FROM poc_research CROSS JOIN (VALUES (5),(15),(30),(60),(240),(1440)) AS horizons(h)
-                                  GROUP BY h ORDER BY h""").fetchall()
+                                  WHERE data_quality='MATCH_AT_FINALIZATION' GROUP BY h ORDER BY h""").fetchall()
                                 response="POC • наблюдаемые горизонты\nНе survival-оценка; неполные наблюдения исключены\n"+"\n".join(f"{r['h']} мин: {r['hits']}/{r['eligible']} ({100*r['hits']/r['eligible']:.1f}%)" if r["eligible"] else f"{r['h']} мин: недостаточно данных" for r in rows)
                             elif cmd in ("Достоверность","/confidence"):
-                                rows=c.execute("SELECT exit_quality,funding_quality,count(*) n,coalesce(sum(gain*notional),0) pnl FROM trades WHERE closed_ms IS NOT NULL GROUP BY 1,2 ORDER BY 1,2").fetchall()
-                                response="Достоверность модели (не реальные исполнения)\n"+"\n".join(f"{r['exit_quality']} / {r['funding_quality']}: {r['n']} | {r['pnl']:.4f} USDT" for r in rows)
+                                rows=c.execute("SELECT entry_quality,exit_quality,funding_quality,count(*) n,coalesce(sum(gain*notional),0) pnl FROM trades WHERE closed_ms IS NOT NULL GROUP BY 1,2,3 ORDER BY 1,2,3").fetchall()
+                                response="Достоверность модели (не реальные исполнения)\n"+"\n".join(f"{r['entry_quality']} / {r['exit_quality']} / {r['funding_quality']}: {r['n']} | {r['pnl']:.4f} USDT" for r in rows)
                             elif cmd in ("Качество данных","/quality"):
                                 g=c.execute("SELECT count(*) n FROM gaps").fetchone()["n"]
                                 h=c.execute("SELECT tf,sum(missing_count) n FROM history_gaps GROUP BY tf ORDER BY tf").fetchall()

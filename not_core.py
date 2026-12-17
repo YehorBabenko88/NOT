@@ -144,7 +144,10 @@ def replay_interval(trade, candles, policy, since, through):
     """No synthetic certainty for boundary candles. A hit outside the observed
     time slice is unknowable from OHLC; record a separately labeled modeled loss.
     Closed interior minutes use a conservative STOP-first convention."""
-    for start,o,h,l,close in candles:
+    for row in candles:
+        start,o,h,l,close=row[:5]
+        if len(row)>5 and row[5]==0:
+            continue # An exchange carry-forward candle is not an executable trade.
         partial=start<since or start+MINUTE>through
         if partial:
             hit = l<=trade["stop"]<=h or l<=trade["target"]<=h
@@ -153,11 +156,20 @@ def replay_interval(trade, candles, policy, since, through):
             else:
                 hit=hit or h>=trade["stop"] or l<=trade["target"]
             guard=trade.get("funding_at")
-            if hit or (guard and start+MINUTE>guard-MINUTE and through>=guard-MINUTE):
+            if hit or (guard and start<guard and start+MINUTE>guard-MINUTE and through>=guard-MINUTE):
                 result=exit_trade(trade,trade["stop"],policy,True)
                 return dict(result,reason="OUTAGE_AMBIGUOUS",quality="BOUNDARY_AMBIGUOUS",ts=max(start,since))
             continue
-        result=settle_outage(trade,[(start,o,h,l,close)],policy,since)
+        guard=trade.get("funding_at")
+        # A guard cannot be retrospectively executed before settlement if there were
+        # no observed trades in its minute. Post-settlement execution must charge funding.
+        result=settle_outage(dict(trade,funding_at=None),[(start,o,h,l,close)],policy,since)
+        if guard and start>=guard-MINUTE and (result is None or start>=guard):
+            early=exit_trade(trade,o,policy)
+            if early is None:
+                x=execution(o,trade["direction"],policy,False)
+                early=dict(exit=x,reason="FUNDING_GUARD",gain=net_return(trade["entry"],x,trade["direction"],policy.fee,trade.get("funding",ZERO)))
+            result=dict(early,ts=start)
         if result:
             both=(l<=trade["stop"] and h>=trade["target"]) if trade["direction"]==1 else (h>=trade["stop"] and l<=trade["target"])
             return dict(result,quality="OHLC_BOTH" if both else "OHLC_REPLAY")

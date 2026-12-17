@@ -279,3 +279,16 @@ class DBTests(unittest.TestCase):
         with patch("not_service.now",return_value=10*86400000):cleanup(self.c,{})
         self.assertEqual(self.c.execute("SELECT count(*) FROM profiles").fetchone()[0],0)
         self.assertEqual(self.c.execute("SELECT censor_reason FROM poc_research").fetchone()[0],"HORIZON")
+
+    def test_historical_funding_used_not_next_ticker(self):
+        from unittest.mock import patch
+        from decimal import Decimal as D
+        self.open_trade(funding_at=60000)
+        with patch("not_service.now",return_value=61000):
+            e=self.engine(None);e.funding_rate=D(".009")
+            e.funding_lookup=lambda at:(D(".001"),D("101"))
+            e.tick({"i":"f","T":61000,"p":"100","v":"1","S":"Buy"})
+        r=self.c.execute("SELECT funding,funding_quality FROM trades").fetchone()
+        self.assertEqual(r["funding"],D(".101"))
+        self.assertEqual(r["funding_quality"],"HISTORICAL_RATE_MARK_PROXY")
+        self.assertEqual(self.c.execute("SELECT settlement_ms FROM funding_audit").fetchone()["settlement_ms"],60000)
