@@ -414,3 +414,23 @@ class DBTests(unittest.TestCase):
         candle(self.c,"1",[0,10,12,9,10,6])
         self.assertEqual(self.c.execute("SELECT status FROM minute_quality").fetchone()["status"],"CANDLE_REVISED")
         self.assertEqual(self.c.execute("SELECT state FROM profiles").fetchone()["state"],"UNKNOWN")
+
+    def test_db_rejects_unqualified_primary_signal(self):
+        from psycopg.errors import CheckViolation
+        self.c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (0,102,102,1,1,0,'OPEN')")
+        sql="""INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,entry_quality)
+               VALUES (0,60001,1,100,102,97,.018,100,.00055,.0002,'MATCH_AT_ENTRY')"""
+        with self.assertRaises(CheckViolation):self.c.execute(sql)
+        self.c.execute("INSERT INTO candles VALUES ('1',0,100,102,100,100,1)")
+        self.c.execute("INSERT INTO minute_quality(minute,status) VALUES (0,'MATCH')")
+        self.c.execute(sql)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM trades").fetchone()[0],1)
+    def test_history_batch_upserts_and_detects_conflicting_duplicate(self):
+        from not_service import store_window
+        from psycopg.rows import dict_row
+        self.c.row_factory=dict_row
+        rows=[[0,1,2,1,2,5],[60000,2,3,2,3,6],[60000,2,3,2,3,7]]
+        self.assertEqual(store_window(self.c,"1",0,120000,rows),1)
+        self.assertEqual(self.c.execute("SELECT count(*) n FROM candles").fetchone()["n"],1)
+        self.assertEqual(store_window(self.c,"1",0,120000,rows[:2]),0)
+        self.assertEqual(self.c.execute("SELECT count(*) n FROM candles").fetchone()["n"],2)

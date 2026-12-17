@@ -75,3 +75,19 @@ CREATE TABLE IF NOT EXISTS analytics_history (
  tf text NOT NULL,start_ms bigint NOT NULL,data jsonb NOT NULL,PRIMARY KEY(tf,start_ms));
 CREATE TABLE IF NOT EXISTS report_snapshots (
  kind text NOT NULL,asof_ms bigint NOT NULL,data jsonb NOT NULL,PRIMARY KEY(kind,asof_ms));
+
+CREATE OR REPLACE FUNCTION not_verified_minute_entry() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF NEW.entry_quality='MATCH_AT_ENTRY' THEN
+   IF NEW.source_minute % 60000 <> 0 OR NEW.opened_ms < NEW.source_minute+60000
+      OR NEW.potential < 0.01 OR NOT EXISTS (
+         SELECT 1 FROM profiles p JOIN minute_quality q USING(minute)
+         JOIN candles b ON b.tf='1' AND b.start_ms=p.minute
+         WHERE p.minute=NEW.source_minute AND p.state='OPEN' AND p.delta_poc=NEW.target AND q.status='MATCH')
+   THEN RAISE EXCEPTION 'unverified minute entry' USING ERRCODE='23514';
+   END IF;
+ END IF;
+ RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS not_verified_minute_entry ON trades;
+CREATE TRIGGER not_verified_minute_entry BEFORE INSERT ON trades FOR EACH ROW EXECUTE FUNCTION not_verified_minute_entry();

@@ -28,7 +28,7 @@ jobs:
           }
   postgres:
     timeout-minutes: 15
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -36,7 +36,7 @@ jobs:
           POSTGRES_PASSWORD: test
           POSTGRES_DB: nottest
         ports: ['5432:5432']
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       NOT_TEST_DSN: postgresql://postgres:test@localhost:5432/nottest
       NOT_PG_BIN: /usr/lib/postgresql/16/bin

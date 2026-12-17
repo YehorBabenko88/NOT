@@ -26,6 +26,7 @@ class TransportTests(unittest.TestCase):
         from not_service import store_window
         c=MagicMock()
         c.execute.return_value.fetchone.return_value=None
+        c.execute.return_value.fetchall.return_value=[]
         rows=[["0","1","2","0.5","1","1"],["60000","1","0.1","0.5","1","1"],["120000","bad","2","0.5","1","1"],["999999","1","2","0.5","1","1"]]
         with patch("not_service.now",return_value=1):
             self.assertEqual(store_window(c,"1",0,180000,rows),2)

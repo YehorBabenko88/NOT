@@ -81,23 +81,23 @@ def rest(cfg,path,**params):
 def db(cfg): return psycopg.connect(cfg["dsn"],row_factory=dict_row,autocommit=True,options="-c statement_timeout=60000 -c lock_timeout=15000",keepalives_idle=30,keepalives_interval=10,keepalives_count=3)
 def setting(c,k,v):
     c.execute("INSERT INTO settings VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(k,str(v)))
+def quarantine_source(c,m,reason):
+    c.execute("UPDATE minute_quality SET status='CANDLE_REVISED',detail=%s WHERE minute=%s",(reason,m))
+    c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
+    c.execute("UPDATE poc_research SET data_quality='SOURCE_REVISED' WHERE minute=%s",(m,))
+    c.execute("UPDATE trades SET entry_quality='SOURCE_REVISED' WHERE source_minute=%s",(m,))
+    c.execute("UPDATE trades SET entry_quality='ENTRY_MINUTE_MISMATCH' WHERE opened_ms>=%s AND opened_ms<%s AND entry_quality<>'SOURCE_REVISED'",(m,m+MINUTE))
+    c.execute("UPDATE trades SET exit_quality='TICK_DATA_MISMATCH' WHERE closed_ms>=%s AND closed_ms<%s AND exit_quality='TICK_MODEL'",(m,m+MINUTE))
+    LOG.warning("minute source revised m=%s",m)
+
 def candle(c,tf,row):
     row=ohlcv(row)
     if tf=="1":
-        # A later REST revision cannot leave an earlier cluster MATCH-qualified.
-        # Only previously matched minutes require the extra audit query.
         q=c.execute("""SELECT b.o,b.h,b.l,b.c,b.v FROM candles b
                        JOIN minute_quality q ON q.minute=b.start_ms
                        WHERE b.tf='1' AND b.start_ms=%s AND q.status='MATCH'""",(row[0],)).fetchone()
         if q and [q[k] for k in ("o","h","l","c","v")]!=row[1:]:
-            m=row[0]
-            c.execute("UPDATE minute_quality SET status='CANDLE_REVISED',detail='REST or candle revision after MATCH' WHERE minute=%s",(m,))
-            c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s AND state<>'USED'",(m,))
-            c.execute("UPDATE poc_research SET data_quality='SOURCE_REVISED' WHERE minute=%s",(m,))
-            c.execute("UPDATE trades SET entry_quality='SOURCE_REVISED' WHERE source_minute=%s",(m,))
-            c.execute("UPDATE trades SET entry_quality='ENTRY_MINUTE_MISMATCH' WHERE opened_ms>=%s AND opened_ms<%s AND entry_quality<>'SOURCE_REVISED'",(m,m+MINUTE))
-            c.execute("UPDATE trades SET exit_quality='TICK_DATA_MISMATCH' WHERE closed_ms>=%s AND closed_ms<%s AND exit_quality='TICK_MODEL'",(m,m+MINUTE))
-            LOG.warning("minute source revised m=%s",m)
+            quarantine_source(c,row[0],"REST or candle revision after MATCH")
     c.execute("INSERT INTO candles VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v",(tf,*row))
 def store_window(c,tf,pos,upper,rows):
     expected=set()
@@ -113,7 +113,20 @@ def store_window(c,tf,pos,upper,rows):
             if row[0] in actual and actual[row[0]]!=row:conflicts.add(row[0])
             actual[row[0]]=row
     for m in conflicts:actual.pop(m,None)
-    for row in actual.values():candle(c,tf,row)
+    if tf=="1":
+        previous=c.execute("""SELECT b.start_ms,b.o,b.h,b.l,b.c,b.v FROM candles b
+            JOIN minute_quality q ON q.minute=b.start_ms WHERE b.tf='1' AND b.start_ms>=%s AND b.start_ms<%s AND q.status='MATCH'""",(pos,upper)).fetchall()
+        for prior in previous:
+            m=prior["start_ms"]
+            if m in conflicts or (m in actual and [prior[k] for k in ("o","h","l","c","v")]!=actual[m][1:]):
+                quarantine_source(c,m,"historical REST revision or contradictory duplicate")
+    if actual:
+        # One PostgreSQL write per REST page, rather than up to 1000 round trips.
+        cols=list(zip(*actual.values()))
+        c.execute("""INSERT INTO candles(tf,start_ms,o,h,l,c,v)
+            SELECT %s,u.* FROM unnest(%s::bigint[],%s::numeric[],%s::numeric[],%s::numeric[],%s::numeric[],%s::numeric[]) AS u
+            ON CONFLICT(tf,start_ms) DO UPDATE SET o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,v=excluded.v""",
+            (tf,*[list(col) for col in cols]))
     missing=len(expected-actual.keys())
     if missing:
         c.execute("INSERT INTO history_gaps VALUES (%s,%s,%s,%s,%s) ON CONFLICT(tf,start_ms,end_ms) DO UPDATE SET missing_count=excluded.missing_count,checked_ms=excluded.checked_ms",(tf,pos,upper,missing,now()))
@@ -434,6 +447,8 @@ class Engine:
         if now()-ts>30000 or ts-now()>5000 or ts<self.watermark or (self.good and m<=self.good[-1]) or (self.last is not None and abs(p/self.last-1)>MAX_JUMP):
             if c.execute("SELECT 1 FROM ticks WHERE id=%s",(ident,)).fetchone():return
         if now()-ts>30000 or ts-now()>5000:
+            if now()-ts>30000 and c.execute("SELECT 1 FROM minute_quality WHERE minute=%s AND status='MATCH'",(m,)).fetchone():
+                quarantine_source(c,m,"late previously unseen trade")
             self.reject(ident,ts,"stale trade or local clock skew")
             return
         if ts<self.watermark or (self.good and m<=self.good[-1]):
