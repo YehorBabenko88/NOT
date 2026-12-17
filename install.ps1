@@ -6,14 +6,16 @@ param(
  [string]$PgAdmin="postgres",
  [string]$Python="python",
  [string]$TelegramChatId="",
- [string]$TelegramUserId=""
+ [string]$TelegramUserId="",
+ [switch]$ReuseExisting
 )
 $ErrorActionPreference="Stop"
 $root=Join-Path $env:ProgramFiles "NOTPaper"
 $data=Join-Path $env:ProgramData "NOTPaper"
 function Check { if ($LASTEXITCODE -ne 0) { throw "External command failed: $LASTEXITCODE" } }
 if(Get-Service NOTPaper -ErrorAction SilentlyContinue){throw "NOTPaper already installed; uninstall service first (database retained)."}
-if(Test-Path (Join-Path $data "config.json")){throw "Existing configuration retained; use repair/reinstall procedure in README, not a new database."}
+if((Test-Path (Join-Path $data "config.json")) -and !$ReuseExisting){throw "Existing configuration retained; use -ReuseExisting for reinstall."}
+if($ReuseExisting -and !(Test-Path (Join-Path $data "config.json"))){throw "No existing configuration to reuse."}
 New-Item -ItemType Directory -Force $root,$data | Out-Null
 # Restrict executable code to administrators and SYSTEM; service identity can read/execute only.
 & icacls.exe $root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX'; Check
@@ -25,6 +27,7 @@ $csc=Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if(!(Test-Path $csc)){throw ".NET Framework C# compiler not found"}
 & $csc /nologo /target:exe "/out:$root\NOTHost.exe" /reference:System.ServiceProcess.dll "$root\service_host.cs"; Check
 # Existing PostgreSQL server required. Unique application role and database; fail if already exist.
+if(!$ReuseExisting){
 $bytes=New-Object byte[] 32
 $rng=[Security.Cryptography.RandomNumberGenerator]::Create();$rng.GetBytes($bytes);$rng.Dispose()
 $pw=([BitConverter]::ToString($bytes)).Replace("-","").ToLowerInvariant()
@@ -50,6 +53,7 @@ if($TelegramChatId -and $TelegramUserId){
  fee="0.00055";slip="0.0002";notional="100"
  telegram_token=$token;telegram_chat_id=$TelegramChatId;telegram_user_id=$TelegramUserId
 } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $data "config.json")
+}
 & sc.exe create NOTPaper binPath= ('"'+$root+'\NOTHost.exe"') start= delayed-auto obj= 'NT AUTHORITY\LocalService' DisplayName= 'NOTUSDT Paper Trading'; Check
 & sc.exe failure NOTPaper reset= 86400 actions= restart/5000/restart/15000/restart/60000; Check
 & sc.exe failureflag NOTPaper 1; Check

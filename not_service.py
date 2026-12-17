@@ -94,6 +94,13 @@ def refresh(c,tf):
         levels=untouched_extrema((r["start_ms"],r["h"],r["l"]) for r in rows)
         with c.cursor() as cur:
             cur.executemany("INSERT INTO levels VALUES (%s,%s,%s,%s)",[(tf,*r) for r in levels])
+        last=rows[-1]
+        after=next_boundary(tf,last["start_ms"]) if tf!="Y" else int(datetime(datetime.fromtimestamp(last["start_ms"]/1000,timezone.utc).year+1,1,1,tzinfo=timezone.utc).timestamp()*1000)
+        lowhigh=c.execute("SELECT min(l) AS lo,max(h) AS hi FROM candles WHERE tf='1' AND start_ms>=%s",(after,)).fetchone()
+        recent=c.execute("SELECT min(p) AS lo,max(p) AS hi FROM ticks WHERE ts>=%s",(after,)).fetchone()
+        values=[x for x in (last["c"],lowhigh["lo"],lowhigh["hi"],recent["lo"],recent["hi"]) if x is not None]
+        if lowhigh["lo"] is not None or recent["lo"] is not None:
+            c.execute("DELETE FROM levels WHERE tf=%s AND price BETWEEN %s AND %s",(tf,min(values),max(values)))
 def close(c,trade,price,ts,policy,outage=False):
     # The fee/slippage model is frozen at entry even if config has changed.
     p=Policy(fee=trade["fee"],slip=trade["slip"])
@@ -105,9 +112,27 @@ def gap(c,reason,policy):
     with c.transaction():
         trade=c.execute("SELECT * FROM trades WHERE closed_ms IS NULL FOR UPDATE").fetchone()
         if trade:close(c,trade,trade["stop"],now(),policy,True)
-        c.execute("UPDATE profiles SET state='UNKNOWN' WHERE state='OPEN'")
+        last=c.execute("SELECT max(ts) AS ts FROM ticks").fetchone()["ts"]
+        start=boundary("1",min(last,now())) if last is not None else boundary("1",now())
+        c.execute("UPDATE profiles SET state='SUSPENDED',suspended_ms=%s WHERE state='OPEN'",(start,))
         c.execute("INSERT INTO gaps(ts,reason) VALUES (%s,%s)",(now(),reason))
         setting(c,"status","RECOVERING")
+def reconcile_profiles(c,through):
+    """OHLC can prove non-touch, not reconstruct a missing cluster."""
+    for r in c.execute("SELECT DISTINCT suspended_ms FROM profiles WHERE state='SUSPENDED'").fetchall():
+        start=r["suspended_ms"]
+        if start is None or start>through:
+            c.execute("UPDATE profiles SET state='UNKNOWN' WHERE state='SUSPENDED' AND suspended_ms IS NOT DISTINCT FROM %s",(start,))
+            continue
+        cov=c.execute("SELECT count(*) AS n,min(l) AS lo,max(h) AS hi FROM candles WHERE tf='1' AND start_ms BETWEEN %s AND %s",(start,through)).fetchone()
+        if cov["n"]!=(through-start)//MINUTE+1:
+            c.execute("UPDATE profiles SET state='UNKNOWN' WHERE state='SUSPENDED' AND suspended_ms=%s",(start,))
+            continue
+        live=c.execute("SELECT min(p) AS lo,max(p) AS hi FROM ticks WHERE ts>=%s",(through+MINUTE,)).fetchone()
+        lo=min(cov["lo"],live["lo"]) if live["lo"] is not None else cov["lo"]
+        hi=max(cov["hi"],live["hi"]) if live["hi"] is not None else cov["hi"]
+        c.execute("UPDATE profiles SET state=CASE WHEN delta_poc BETWEEN %s AND %s THEN 'TOUCHED' ELSE 'OPEN' END,suspended_ms=NULL WHERE state='SUSPENDED' AND suspended_ms=%s",(lo,hi,start))
+
 class Engine:
     def __init__(self,c,policy):
         self.c=c;self.policy=policy;self.first=boundary("1",now())+MINUTE
@@ -123,18 +148,22 @@ class Engine:
         row=c.execute("INSERT INTO ticks VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(t["i"],ts,p,q,t["S"])).fetchone()
         if not row:return
         m=boundary("1",ts)
-        if ts<self.watermark and c.execute("SELECT 1 FROM profiles WHERE minute=%s",(m,)).fetchone():
+        if ts<self.watermark:
             c.execute("UPDATE profiles SET state='UNKNOWN' WHERE minute=%s",(m,))
-            self.invalidate("late tick after profile finalization")
+            self.invalidate("late tick after observed market decision")
             return
-        if ts<self.watermark: return # kept for audit; never used as current execution
+        if self.good and ts>=self.good[-1]+3*MINUTE:
+            self.invalidate("missing minute confirmation")
+            return
         prev=self.last or p;self.last=p;self.watermark=ts
         c.execute("UPDATE profiles SET state='TOUCHED',touched_ms=%s WHERE state='OPEN' AND minute+60000<=%s AND delta_poc BETWEEN %s AND %s",(ts,ts,min(prev,p),max(prev,p)))
         c.execute("DELETE FROM levels WHERE price BETWEEN %s AND %s",(min(prev,p),max(prev,p)))
         trade=c.execute("SELECT * FROM trades WHERE closed_ms IS NULL FOR UPDATE").fetchone()
         if trade:
             # Funding settlement is not assumed free: exit before the boundary.
-            if self.next_funding and ts>=self.next_funding-60000:
+            if not trade["funding_at"] or ts>=trade["funding_at"]:
+                close(c,trade,p,ts,self.policy,True)
+            elif ts>=trade["funding_at"]-60000:
                 pol=Policy(fee=trade["fee"],slip=trade["slip"])
                 from not_core import execution,net_return
                 x=execution(p,trade["direction"],pol,False)
@@ -148,13 +177,18 @@ class Engine:
         for level in c.execute("SELECT minute,delta_poc FROM profiles WHERE state='OPEN' AND minute+60000<=%s ORDER BY abs(delta_poc-%s),minute DESC",(ts,p)):
             signal=candidate(p,level["delta_poc"],self.policy)
             if not signal:continue
-            c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(level["minute"],ts,signal["direction"],signal["entry"],signal["target"],signal["stop"],signal["potential"],self.policy.notional,self.policy.fee,self.policy.slip))
+            context={r["tf"]:r["data"] for r in c.execute("SELECT tf,data FROM analytics")}
+            context["cluster"]={k:str(v) for k,v in c.execute("SELECT delta,buy,sell,volume_poc FROM profiles WHERE minute=%s",(level["minute"],)).fetchone().items()}
+            nearest=c.execute("SELECT tf,kind,price FROM levels ORDER BY abs(price-%s) LIMIT 10",(p,)).fetchall()
+            context["nearest_levels"]=[{k:str(v) for k,v in r.items()} for r in nearest]
+            c.execute("INSERT INTO trades(source_minute,opened_ms,direction,entry,target,stop,potential,notional,fee,slip,funding_at,context) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(level["minute"],ts,signal["direction"],signal["entry"],signal["target"],signal["stop"],signal["potential"],self.policy.notional,self.policy.fee,self.policy.slip,self.next_funding,Jsonb(context)))
             c.execute("UPDATE profiles SET state='USED' WHERE minute=%s",(level["minute"],))
             break
     def confirm(self,tf,k):
         if not k["confirm"]:return
         m=int(k["start"])
         candle(self.c,tf,[m,k["open"],k["high"],k["low"],k["close"],k["volume"]])
+        self.c.execute("UPDATE history_cursor SET next_ms=%s WHERE tf=%s AND next_ms=%s",(next_boundary(tf,m),tf,m))
         if tf=="1":
             self.pending[m]=(k,now()+3000)
         else:
@@ -178,11 +212,14 @@ class Engine:
             state="TOUCHED" if later["lo"] is not None and lo<=target<=hi else "OPEN"
             # An equal candle close is not an eligible naked level: next tick would touch it.
             if target==D(k["close"]):state="TOUCHED"
-            c.execute("INSERT INTO profiles VALUES (%s,%s,%s,%s,%s,%s,%s,NULL)",(m,profile["volume_poc"],target,profile["delta_at_poc"],profile["buy"],profile["sell"],state))
+            c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (%s,%s,%s,%s,%s,%s,%s)",(m,profile["volume_poc"],target,profile["delta_at_poc"],profile["buy"],profile["sell"],state))
             with c.cursor() as cur:
                 cur.executemany("INSERT INTO clusters VALUES (%s,%s,%s,%s)",[(m,p,*vol) for p,vol in profile["bins"].items()])
             if self.good and m!=self.good[-1]+MINUTE:self.good.clear()
+            was_ready=len(self.good)==self.policy.warmup
             self.good.append(m)
+            if not was_ready and len(self.good)==self.policy.warmup:
+                reconcile_profiles(c,m)
             setting(c,"status","READY" if len(self.good)==self.policy.warmup else "WARMUP")
             refresh(c,"1")
 def run(stop):
@@ -200,6 +237,8 @@ def run(stop):
                 if cfg.get("telegram_token"):
                     from telegram_ui import start_once
                     start_once(cfg,stop)
+                backfill(c,cfg,stop)
+                if stop.is_set():break
                 backfill(c,cfg,stop)
                 if stop.is_set():break
                 for tf in (*INTERVALS,"Y"):refresh(c,tf)
