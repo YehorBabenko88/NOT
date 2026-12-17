@@ -50,3 +50,14 @@ CREATE TABLE IF NOT EXISTS minute_quality (
 CREATE TABLE IF NOT EXISTS funding_audit (
  trade_id bigint NOT NULL REFERENCES trades(id), settlement_ms bigint NOT NULL, rate numeric NOT NULL,
  mark_proxy numeric NOT NULL, source text NOT NULL, PRIMARY KEY(trade_id,settlement_ms));
+
+CREATE TABLE IF NOT EXISTS poc_research (
+ minute bigint PRIMARY KEY, target numeric NOT NULL, reference_close numeric NOT NULL,
+ signed_delta numeric NOT NULL, volume numeric NOT NULL, features jsonb NOT NULL,
+ first_touch_ms bigint, touch_quality text, censored_ms bigint, censor_reason text,
+ max_toward numeric NOT NULL DEFAULT 0, max_away numeric NOT NULL DEFAULT 0,
+ last_observed_ms bigint, initial_context jsonb NOT NULL DEFAULT '{}'::jsonb);
+CREATE INDEX IF NOT EXISTS poc_research_active ON poc_research(target) WHERE first_touch_ms IS NULL AND censored_ms IS NULL;
+CREATE TABLE IF NOT EXISTS minute_features (
+ minute bigint PRIMARY KEY, data jsonb NOT NULL, delta numeric NOT NULL, cvd_segment numeric NOT NULL, segment_start bigint NOT NULL);
+CREATE INDEX IF NOT EXISTS minute_features_segment ON minute_features(segment_start,minute);

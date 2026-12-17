@@ -50,7 +50,7 @@ def stats(c,since=0):
 def loop(cfg,stop):
     base="https://api.telegram.org/bot"+cfg["telegram_token"]+"/"
     chat=int(cfg["telegram_chat_id"]); user=int(cfg["telegram_user_id"])
-    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
+    buttons={"keyboard":[[{"text":"Статистика"},{"text":"Сегодня"},{"text":"7 дней"},{"text":"30 дней"}],[{"text":"Статус"},{"text":"Уровни"},{"text":"Индикаторы"}],[{"text":"Сделка"},{"text":"История"},{"text":"Качество данных"}],[{"text":"Исследование POC"},{"text":"Достоверность"}],[{"text":"Пауза"},{"text":"Продолжить"}]],"resize_keyboard":True}
     def call(method,**data):
         r=requests.post(base+method,json=data,timeout=(5,35));r.raise_for_status()
         j=r.json()
@@ -85,6 +85,16 @@ def loop(cfg,stop):
                                 rows=c.execute("SELECT tf,data FROM analytics WHERE tf IN ('1','5','15','60','D','M','Y') ORDER BY tf").fetchall()
                                 response="SMA/EMA (закрытые свечи)\n"+"\n".join(r["tf"]+": "+", ".join(n+"="+v[0][:12]+"/"+v[1][:12] for n,v in r["data"].get("ma",{}).items())+"; crosses="+str(r["data"].get("period_cross",[])) for r in rows)
                                 response=response[:3800]
+                            elif cmd in ("Исследование POC","/research"):
+                                rows=c.execute("""SELECT h,
+                                  count(*) FILTER(WHERE first_touch_ms IS NOT NULL AND first_touch_ms-minute-60000<=h*60000) hits,
+                                  count(*) FILTER(WHERE first_touch_ms IS NOT NULL OR coalesce(censored_ms,last_observed_ms,minute+60000)>=minute+60000+h*60000) eligible
+                                  FROM poc_research CROSS JOIN (VALUES (5),(15),(30),(60),(240),(1440)) AS horizons(h)
+                                  GROUP BY h ORDER BY h""").fetchall()
+                                response="POC • наблюдаемые горизонты\nНе survival-оценка; неполные наблюдения исключены\n"+"\n".join(f"{r['h']} мин: {r['hits']}/{r['eligible']} ({100*r['hits']/r['eligible']:.1f}%)" if r["eligible"] else f"{r['h']} мин: недостаточно данных" for r in rows)
+                            elif cmd in ("Достоверность","/confidence"):
+                                rows=c.execute("SELECT exit_quality,funding_quality,count(*) n,coalesce(sum(gain*notional),0) pnl FROM trades WHERE closed_ms IS NOT NULL GROUP BY 1,2 ORDER BY 1,2").fetchall()
+                                response="Достоверность модели (не реальные исполнения)\n"+"\n".join(f"{r['exit_quality']} / {r['funding_quality']}: {r['n']} | {r['pnl']:.4f} USDT" for r in rows)
                             elif cmd in ("Качество данных","/quality"):
                                 g=c.execute("SELECT count(*) n FROM gaps").fetchone()["n"]
                                 h=c.execute("SELECT tf,sum(missing_count) n FROM history_gaps GROUP BY tf ORDER BY tf").fetchall()

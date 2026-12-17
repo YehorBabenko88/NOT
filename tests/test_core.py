@@ -75,4 +75,11 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(result["reason"],"OUTAGE_AMBIGUOUS")
         self.assertLess(result["gain"],0)
         self.assertEqual(replay_interval(t,[row],p,0,60000)["quality"],"OHLC_REPLAY")
+    def test_features(self):
+        rows=[(D(1),D(10),"Buy"),(D(1),D(9),"Sell"),(D(2),D(7),"Sell")]
+        r=cluster_features(cluster(rows),rows)
+        self.assertEqual(D(r["vwap"]),D(33)/26)
+        self.assertEqual(r["positive_poc"],"1")
+        self.assertEqual(r["negative_poc"],"2")
+        self.assertEqual(r["trade_count"],3)
 if __name__=="__main__":unittest.main()

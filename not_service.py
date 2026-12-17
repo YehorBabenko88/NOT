@@ -222,6 +222,9 @@ def gap(c,reason,policy=None):
         start=boundary("1",min(last,now())) if last is not None else boundary("1",now())
         c.execute("UPDATE profiles SET state='SUSPENDED',suspended_ms=%s WHERE state='OPEN'",(start,))
         c.execute("INSERT INTO gaps(ts,reason) VALUES (%s,%s)",(now(),reason))
+        # The research sample stops at observation loss. Trade targets can recover,
+        # but their research trajectory must not falsely become complete.
+        c.execute("UPDATE poc_research SET censored_ms=greatest(minute+60000,coalesce(last_observed_ms,minute+60000)),censor_reason='OBSERVATION_GAP' WHERE first_touch_ms IS NULL AND censored_ms IS NULL")
         setting(c,"status","RECOVERING")
 def reconcile_profiles(c,through):
     """OHLC can prove non-touch, not reconstruct a missing cluster."""
@@ -244,6 +247,7 @@ class Engine:
         self.c=c;self.policy=policy;self.first=boundary("1",now())+MINUTE
         self.last=None;self.good=deque(maxlen=policy.warmup);self.pending={}
         self.watermark=0;self.next_funding=None;self.funding_rate=None;self.requires_reconnect=False
+        self.segment_start=self.first;self.cvd=D(0)
         # klines(start,end) -> validated exchange 1m rows; catch_up(tf) -> REST fill from the history cursor.
         self.klines=klines;self.catch_up=catch_up;self.funding_lookup=funding_lookup
     def invalidate(self,reason):
@@ -251,6 +255,7 @@ class Engine:
         gap(self.c,reason,self.policy)
         self.good.clear();self.pending.clear();self.first=boundary("1",now())+MINUTE
         self.last=None;self.watermark=0;self.requires_reconnect=True
+        self.segment_start=self.first;self.cvd=D(0)
     def ticker(self,data):
         """Bybit tickers snapshot/delta. Implausible values are ignored, not trusted."""
         t=now()
@@ -344,6 +349,9 @@ class Engine:
             # An unchanged price cannot touch anything the previous trade did not already touch.
             c.execute("UPDATE profiles SET state='TOUCHED',touched_ms=%s WHERE state='OPEN' AND minute+60000<=%s AND delta_poc BETWEEN %s AND %s",(ts,ts,min(prev,p),max(prev,p)))
             c.execute("DELETE FROM levels WHERE price BETWEEN %s AND %s",(min(prev,p),max(prev,p)))
+            c.execute("""UPDATE poc_research SET first_touch_ms=%s,touch_quality='TICK_CROSS',
+                       max_toward=greatest(max_toward,abs(target-reference_close)/reference_close),last_observed_ms=%s
+                       WHERE first_touch_ms IS NULL AND censored_ms IS NULL AND minute+60000<=%s AND target BETWEEN %s AND %s""",(ts,ts,ts,min(prev,p),max(prev,p)))
         trade=c.execute("SELECT * FROM trades WHERE closed_ms IS NULL FOR UPDATE").fetchone()
         if trade:
             self.manage(trade,p,ts)
@@ -395,7 +403,7 @@ class Engine:
             valid=(profile is None and volume==0) or (profile is not None and observed==volume and min(profile["bins"])==low and max(profile["bins"])==high)
             c.execute("INSERT INTO minute_quality VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(minute) DO UPDATE SET status=excluded.status,expected_volume=excluded.expected_volume,observed_volume=excluded.observed_volume,block_volume=excluded.block_volume,rpi_volume=excluded.rpi_volume,trade_count=excluded.trade_count,detail=excluded.detail",(m,"MATCH" if valid else "MISMATCH",volume,observed,block,rpi,len(rows),"strict all-trade volume and range"))
             if profile is None and volume==0:
-                pass  # A minute without trades is consistent and contiguous; it has no POC.
+                c.execute("INSERT INTO minute_features VALUES (%s,%s,0,%s,%s) ON CONFLICT(minute) DO NOTHING",(m,Jsonb({"trade_count":0}),self.cvd,self.segment_start))
             elif (not profile or profile["buy"]+profile["sell"]!=volume or
                 min(profile["bins"])!=low or max(profile["bins"])!=high):
                 # Volume agreement is necessary but not a proof of tick completeness.
@@ -409,9 +417,36 @@ class Engine:
                 # An equal candle close is not an eligible naked level: next tick would touch it.
                 if target==close_:state="TOUCHED"
                 if profile["delta_at_poc"]==0:state="UNKNOWN"
+                feat=cluster_features(profile,values)
+                prevfeat=c.execute("SELECT data FROM minute_features WHERE minute=%s",(m-MINUTE,)).fetchone()
+                if prevfeat and prevfeat["data"].get("delta_poc") is not None:
+                    feat["poc_migration"]=str(target-D(prevfeat["data"]["delta_poc"]))
+                feat["delta_poc"]=str(target);feat["volume_poc"]=str(profile["volume_poc"])
+                feat["block_volume"]=str(block);feat["rpi_volume"]=str(rpi)
+                tr=c.execute("SELECT h,l,c FROM candles WHERE tf='1' AND start_ms<=%s ORDER BY start_ms DESC LIMIT 15",(m,)).fetchall()
+                if len(tr)==15:
+                    ranges=[max(tr[i]["h"]-tr[i]["l"],abs(tr[i]["h"]-tr[i+1]["c"]),abs(tr[i]["l"]-tr[i+1]["c"])) for i in range(14)]
+                    feat["atr14_simple"]=str(sum(ranges,D(0))/14)
+                delta=profile["buy"]-profile["sell"];self.cvd+=delta
+                c.execute("INSERT INTO minute_features VALUES (%s,%s,%s,%s,%s) ON CONFLICT(minute) DO NOTHING",(m,Jsonb(feat),delta,self.cvd,self.segment_start))
+                context={r["tf"]:r["data"] for r in c.execute("SELECT tf,data FROM analytics")}
+                if target!=close_ and profile["delta_at_poc"]!=0:
+                    touched=state=="TOUCHED"
+                    c.execute("""INSERT INTO poc_research(minute,target,reference_close,signed_delta,volume,features,first_touch_ms,touch_quality,max_toward,last_observed_ms,initial_context)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(minute) DO NOTHING""",
+                        (m,target,close_,profile["delta_at_poc"],volume,Jsonb(feat),m+MINUTE if touched else None,"PRE_FINALIZATION_INTERVAL" if touched else None,
+                         abs(target-close_)/close_ if touched else D(0),m+MINUTE,Jsonb(context)))
                 c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (%s,%s,%s,%s,%s,%s,%s)",(m,profile["volume_poc"],target,profile["delta_at_poc"],profile["buy"],profile["sell"],state))
                 with c.cursor() as cur:
                     cur.executemany("INSERT INTO clusters VALUES (%s,%s,%s,%s)",[(m,p,*vol) for p,vol in profile["bins"].items()])
+            # Update excursion once per verified minute, not once per tick.
+            # Bounds are minute-resolution; a touch in this minute is excluded from excursion updates.
+            c.execute("""UPDATE poc_research SET
+               max_toward=greatest(max_toward,least(abs(target-reference_close)/reference_close,
+                 CASE WHEN target>reference_close THEN (%s-reference_close)/reference_close ELSE (reference_close-%s)/reference_close END)),
+               max_away=greatest(max_away,CASE WHEN target>reference_close THEN (reference_close-%s)/reference_close ELSE (%s-reference_close)/reference_close END),
+               last_observed_ms=%s
+               WHERE first_touch_ms IS NULL AND censored_ms IS NULL AND minute<%s""",(high,low,low,high,m+MINUTE,m))
             if self.good and m!=self.good[-1]+MINUTE:
                 self.invalidate("non-contiguous confirmed profiles")
                 return
@@ -441,6 +476,8 @@ def cleanup(c,cfg,stop=None,batch=20000):
     removed={}
     # Audit rejection history is bounded independently of raw ticks.
     c.execute("DELETE FROM rejected_ticks WHERE received_ms<%s",(t-90*DAY,))
+    # Seven-day research horizon; censor rather than count as a failed touch.
+    c.execute("UPDATE poc_research SET censored_ms=greatest(minute+60000,coalesce(last_observed_ms,minute+60000)),censor_reason='HORIZON' WHERE first_touch_ms IS NULL AND censored_ms IS NULL AND minute<%s",(t-7*DAY,))
     for name,sql,before in jobs:
         n=0
         while not (stop and stop.is_set()):

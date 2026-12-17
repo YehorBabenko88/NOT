@@ -270,3 +270,12 @@ class DBTests(unittest.TestCase):
     def test_boundary_target_not_verified(self):
         r,_=self.replay(self.candles([99]*6,[103,101,101,101,101,101]))
         self.assertEqual(r["exit_quality"],"BOUNDARY_AMBIGUOUS")
+
+    def test_research_survives_profile_cleanup(self):
+        from unittest.mock import patch
+        from not_service import cleanup
+        self.c.execute("INSERT INTO poc_research(minute,target,reference_close,signed_delta,volume,features,last_observed_ms) VALUES (0,1,2,1,1,'{}',60000)")
+        self.c.execute("INSERT INTO profiles(minute,volume_poc,delta_poc,delta,buy,sell,state) VALUES (0,1,1,1,1,0,'UNKNOWN')")
+        with patch("not_service.now",return_value=10*86400000):cleanup(self.c,{})
+        self.assertEqual(self.c.execute("SELECT count(*) FROM profiles").fetchone()[0],0)
+        self.assertEqual(self.c.execute("SELECT censor_reason FROM poc_research").fetchone()[0],"HORIZON")
